@@ -213,8 +213,8 @@ def run_experiment_realdata(dataset_folder, dataset_name):
     np.random.seed(42)
     model = MLDynED(
         n_labels=n_labels,
-        pool_size=50,
-        active_size=10,
+        pool_size=20,
+        active_size=5,
         lambda_init=0.5,
         lambda_delta=0.1,
         window_size=min(500, n_train // 2)  # Adapt window size to dataset size
@@ -250,11 +250,50 @@ def run_experiment_realdata(dataset_folder, dataset_name):
     y_true_arr = np.array(all_y_true)
     y_pred_arr = np.array(all_y_pred)
     
-    # Hamming Loss
+    # Hamming Loss and Hamming Score
     hamming_loss = np.mean(y_true_arr != y_pred_arr)
+    hamming_score = 1 - hamming_loss
     
-    # Exact Match Accuracy
+    # Subset Accuracy (Exact Match)
     exact_match = correct / n_test if n_test > 0 else 0.0
+    subset_accuracy = exact_match
+    
+    # Example-based metrics (per-sample, then averaged)
+    n_samples = len(y_true_arr)
+    ex_accuracies = []
+    ex_precisions = []
+    ex_recalls = []
+    ex_f1s = []
+    
+    for i in range(n_samples):
+        y_t = y_true_arr[i]
+        y_p = y_pred_arr[i]
+        
+        tp = np.sum((y_t == 1) & (y_p == 1))
+        fp = np.sum((y_t == 0) & (y_p == 1))
+        fn = np.sum((y_t == 1) & (y_p == 0))
+        tn = np.sum((y_t == 0) & (y_p == 0))
+        
+        # Example Accuracy: (TP + TN) / total labels
+        ex_acc = (tp + tn) / len(y_t) if len(y_t) > 0 else 0
+        ex_accuracies.append(ex_acc)
+        
+        # Example Precision: TP / (TP + FP)
+        ex_prec = tp / (tp + fp) if (tp + fp) > 0 else 0
+        ex_precisions.append(ex_prec)
+        
+        # Example Recall: TP / (TP + FN)
+        ex_rec = tp / (tp + fn) if (tp + fn) > 0 else 0
+        ex_recalls.append(ex_rec)
+        
+        # Example F1: 2 * P * R / (P + R)
+        ex_f1 = 2 * ex_prec * ex_rec / (ex_prec + ex_rec) if (ex_prec + ex_rec) > 0 else 0
+        ex_f1s.append(ex_f1)
+    
+    example_accuracy = np.mean(ex_accuracies)
+    example_precision = np.mean(ex_precisions)
+    example_recall = np.mean(ex_recalls)
+    example_f1 = np.mean(ex_f1s)
     
     # Micro metrics
     micro_precision = precision_score(y_true_arr, y_pred_arr, average='micro', zero_division=0)
@@ -266,8 +305,8 @@ def run_experiment_realdata(dataset_folder, dataset_name):
     macro_recall = recall_score(y_true_arr, y_pred_arr, average='macro', zero_division=0)
     macro_f1 = f1_score(y_true_arr, y_pred_arr, average='macro', zero_division=0)
     
-    print(f"   Exact Match: {exact_match*100:.2f}%, Hamming Loss: {hamming_loss:.4f}, "
-          f"Micro-F1: {micro_f1:.4f}, Drifts: {drift_count}")
+    print(f"   Subset Acc: {subset_accuracy*100:.2f}%, Hamming Score: {hamming_score:.4f}, "
+          f"Ex-F1: {example_f1:.4f}, Micro-F1: {micro_f1:.4f}, Drifts: {drift_count}")
     
     return {
         'dataset': dataset_name,
@@ -275,8 +314,13 @@ def run_experiment_realdata(dataset_folder, dataset_name):
         'n_test': n_test,
         'n_features': n_features,
         'n_labels': n_labels,
-        'exact_match_accuracy': exact_match,
+        'subset_accuracy': subset_accuracy,
+        'hamming_score': hamming_score,
         'hamming_loss': hamming_loss,
+        'example_accuracy': example_accuracy,
+        'example_precision': example_precision,
+        'example_recall': example_recall,
+        'example_f1': example_f1,
         'micro_precision': micro_precision,
         'micro_recall': micro_recall,
         'micro_f1': micro_f1,
@@ -295,7 +339,7 @@ def main():
     print("=" * 60)
     
     # Find all dataset folders in realdata
-    realdata_path = 'dataset/realdata2'
+    realdata_path = 'dataset/realdata'
     dataset_folders = [d for d in os.listdir(realdata_path) 
                        if os.path.isdir(os.path.join(realdata_path, d))]
     dataset_folders.sort()
@@ -334,22 +378,24 @@ def main():
     print(f"{'='*60}")
     
     # Print summary table
-    print("\n" + "=" * 100)
+    print("\n" + "=" * 140)
     print("SUMMARY OF RESULTS")
-    print("=" * 100)
-    print(f"{'Dataset':<15} {'Train':>8} {'Test':>8} {'Exact Match':>12} {'Hamming':>10} {'Micro-F1':>10} {'Macro-F1':>10}")
-    print("-" * 100)
+    print("=" * 140)
+    print(f"{'Dataset':<15} {'S.Acc':>8} {'H.Sco':>8} {'Ex.Acc':>8} {'Ex.Pre':>8} {'Ex.Rec':>8} {'Ex.F1':>8} {'Mi.F1':>8} {'Ma.F1':>8}")
+    print("-" * 140)
     for _, row in results_df.iterrows():
-        print(f"{row['dataset']:<15} {row['n_train']:>8} {row['n_test']:>8} "
-              f"{row['exact_match_accuracy']*100:>11.2f}% {row['hamming_loss']:>10.4f} "
-              f"{row['micro_f1']:>10.4f} {row['macro_f1']:>10.4f}")
-    print("-" * 100)
+        print(f"{row['dataset']:<15} {row['subset_accuracy']:>8.4f} {row['hamming_score']:>8.4f} "
+              f"{row['example_accuracy']:>8.4f} {row['example_precision']:>8.4f} "
+              f"{row['example_recall']:>8.4f} {row['example_f1']:>8.4f} "
+              f"{row['micro_f1']:>8.4f} {row['macro_f1']:>8.4f}")
+    print("-" * 140)
     
     # Averages
-    print(f"{'AVERAGE':<15} {'-':>8} {'-':>8} {results_df['exact_match_accuracy'].mean()*100:>11.2f}% "
-          f"{results_df['hamming_loss'].mean():>10.4f} "
-          f"{results_df['micro_f1'].mean():>10.4f} {results_df['macro_f1'].mean():>10.4f}")
-    print("=" * 100)
+    print(f"{'AVERAGE':<15} {results_df['subset_accuracy'].mean():>8.4f} {results_df['hamming_score'].mean():>8.4f} "
+          f"{results_df['example_accuracy'].mean():>8.4f} {results_df['example_precision'].mean():>8.4f} "
+          f"{results_df['example_recall'].mean():>8.4f} {results_df['example_f1'].mean():>8.4f} "
+          f"{results_df['micro_f1'].mean():>8.4f} {results_df['macro_f1'].mean():>8.4f}")
+    print("=" * 140)
 
 
 if __name__ == "__main__":

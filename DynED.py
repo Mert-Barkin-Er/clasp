@@ -201,7 +201,8 @@ def _make_online_binary_clf(random_state: int) -> SGDClassifier:
         alpha=1e-4,
         learning_rate="optimal",
         fit_intercept=True,
-        random_state=random_state
+        random_state=random_state,
+        n_jobs=-1
     )
 
 class MLHT(BaseClassifier):
@@ -788,15 +789,8 @@ class MLDynED:
             self._optimize_thresholds_f1()
         
         # 2. Update performance and prediction history
-        # Only track active ensemble + small random sample of pool (not all 100)
-        classifiers_to_track = list(self.active_ensemble)
-        # Add small random sample from pool for diversity measurement
-        pool_sample = [c for c in self.pool if c not in self.active_ensemble]
-        if len(pool_sample) > 5:
-            pool_sample = list(np.random.choice(pool_sample, size=5, replace=False))
-        classifiers_to_track.extend(pool_sample)
-        
-        for clf in classifiers_to_track:
+        # Only track active ensemble (skip pool for speed)
+        for clf in self.active_ensemble:
             try:
                 clf_pred = clf.predict(x)
                 clf_hl = self._hamming_loss(y, clf_pred)
