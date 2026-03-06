@@ -140,7 +140,7 @@ def run_experiment_realdata(arff_path, dataset_name):
     
     # Split into train/test (70/30)
     X_train, X_test, Y_train, Y_test = train_test_split(
-        X, Y, test_size=0.3, random_state=42
+        X, Y, test_size=0.3, random_state=42, shuffle=False
     )
     
     n_train = len(X_train)
