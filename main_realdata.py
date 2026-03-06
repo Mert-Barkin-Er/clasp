@@ -1,162 +1,128 @@
 """
 Run ML-DynED on all real multi-label datasets with prequential evaluation.
-Uses separate train/test splits - trains on train set, then prequential evaluation on test set.
+Loads single ARFF files and splits into train/test (70/30).
 Results are saved to a CSV file.
 """
+import re
 import numpy as np
 from scipy.io import arff as scipy_arff
 import arff as liac_arff  # For sparse ARFF support
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import precision_score, recall_score, f1_score
+from sklearn.model_selection import train_test_split
 from DynED import MLDynED
 import os
-import glob
 from datetime import datetime
-import xml.etree.ElementTree as ET
 from tqdm import tqdm
 
-# Define known label columns for datasets without XML
-KNOWN_LABELS = {
-    'yelp': ['IsFoodGood', 'IsServiceGood', 'IsAmbianceGood', 'IsDealsGood', 
-             'IsPriceGood', 'IsRatingBad', 'IsRatingModerate', 'IsRatingGood']
-}
 
-
-def parse_labels_from_xml(xml_path):
-    """Parse label names from Mulan XML file."""
-    if not os.path.exists(xml_path):
-        return None
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
-    # Handle namespace
-    ns = {'mulan': 'http://mulan.sourceforge.net/labels'}
-    labels = []
-    for label in root.findall('.//mulan:label', ns):
-        labels.append(label.get('name'))
-    # If no namespace worked, try without
-    if not labels:
-        for label in root.findall('.//label'):
-            labels.append(label.get('name'))
-    return labels if labels else None
-
-
-def load_real_arff(filepath, label_names=None):
+def load_single_arff(filepath):
     """
-    Load real-world multi-label ARFF file.
-    Supports both dense and sparse ARFF formats.
-    
-    For real datasets:
-    - Features can be named Att1, Att2, ... or other names
-    - Labels can be named Class1, Class2, ... or specific names from XML
-    - Labels can be at the beginning or end of the file
+    Load a single multi-label ARFF file.
+    Auto-detects labels as {0,1} nominal attributes.
     
     Args:
         filepath: Path to ARFF file
-        label_names: List of label column names (from XML) or None to auto-detect
+        
+    Returns:
+        X, Y, feature_names, label_names
     """
-    # Try scipy first (faster for dense), fall back to liac-arff (supports sparse)
-    try:
-        data, meta = scipy_arff.loadarff(filepath)
-        df = pd.DataFrame(data)
-    except ValueError:
-        # Likely sparse ARFF - use liac-arff
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-            arff_data = liac_arff.load(f)
+    # Try liac-arff first (better attribute type detection)
+    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+        arff_data = liac_arff.load(f)
+    
+    attr_names = []
+    attr_types = []
+    for attr in arff_data['attributes']:
+        attr_names.append(attr[0])
+        attr_types.append(attr[1])
+    
+    n_attrs = len(attr_names)
+    
+    # Convert data to dense format
+    rows = []
+    for row in arff_data['data']:
+        if isinstance(row, dict):
+            # Sparse format: {index: value, ...}
+            dense_row = [0.0] * n_attrs
+            for idx, val in row.items():
+                dense_row[idx] = val
+            rows.append(dense_row)
+        else:
+            rows.append(list(row))
+    
+    df = pd.DataFrame(rows, columns=attr_names)
+    
+    # Detect labels: {0,1} or {'0','1'} nominal attributes
+    label_cols = []
+    feature_cols = []
+    
+    # First pass: identify binary attributes
+    binary_cols = []
+    non_binary_cols = []
+    
+    for i, (name, atype) in enumerate(zip(attr_names, attr_types)):
+        is_binary = False
+        if isinstance(atype, (list, tuple)):
+            # Check if it's a binary {0,1} attribute
+            atype_set = set(str(v) for v in atype)
+            if atype_set == {'0', '1'} or atype_set == {0, 1}:
+                is_binary = True
         
-        attr_names = [attr[0] for attr in arff_data['attributes']]
-        n_attrs = len(attr_names)
-        
-        # Convert sparse data to dense
-        rows = []
-        for row in arff_data['data']:
-            if isinstance(row, dict):
-                # Sparse format: {index: value, ...}
-                dense_row = [0.0] * n_attrs
-                for idx, val in row.items():
-                    dense_row[idx] = val
-                rows.append(dense_row)
+        if is_binary:
+            binary_cols.append(name)
+        else:
+            non_binary_cols.append(name)
+    
+    # If ALL attributes are binary (e.g., Corel datasets), use naming heuristics
+    # Features typically have names like "Cluster0", "Cluster1", etc.
+    if len(non_binary_cols) == 0:
+        for name in attr_names:
+            # Features: Cluster0, Cluster1, ..., or similar numeric patterns
+            if re.match(r'^Cluster\d+$', name, re.IGNORECASE):
+                feature_cols.append(name)
             else:
-                # Dense format
-                rows.append(list(row))
-        
-        df = pd.DataFrame(rows, columns=attr_names)
-    
-    # Convert bytes to proper types
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].apply(lambda x: x.decode() if isinstance(x, bytes) else x)
-    
-    # Identify label columns
-    if label_names is not None:
-        # Use provided label names
-        label_cols = [col for col in label_names if col in df.columns]
+                label_cols.append(name)
     else:
-        # Auto-detect: labels are typically columns starting with 'Class'
-        label_cols = [col for col in df.columns if col.lower().startswith('class')]
-        
-        # If no Class columns found, don't auto-detect (requires explicit labels)
-        if not label_cols:
-            raise ValueError(f"Could not auto-detect labels for {filepath}. Please provide label_names.")
+        # Standard case: binary = labels, non-binary = features
+        label_cols = binary_cols
+        feature_cols = non_binary_cols
     
-    # Feature columns are everything except labels
-    feature_cols = [col for col in df.columns if col not in label_cols]
+    if not label_cols:
+        raise ValueError(f"No label columns detected in {filepath}")
     
-    # Encode categorical features
+    if not feature_cols:
+        raise ValueError(f"No feature columns detected in {filepath}. "
+                        f"Total attributes: {n_attrs}, Binary attributes: {len(binary_cols)}")
+    
+    # Convert features to numeric
     for col in feature_cols:
         if df[col].dtype == object:
-            df[col] = pd.Categorical(df[col]).codes.astype(float)
+            # Try numeric first, then categorical encoding
+            try:
+                df[col] = pd.to_numeric(df[col], errors='raise')
+            except:
+                df[col] = pd.Categorical(df[col]).codes.astype(float)
         else:
             df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
     
-    # Ensure labels are integer
+    # Convert labels to integer
     for col in label_cols:
         df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
     
-    X = df[feature_cols].values.astype(float).tolist()
-    Y = df[label_cols].values.astype(int).tolist()
+    X = df[feature_cols].values.astype(float)
+    Y = df[label_cols].values.astype(int)
     
     return X, Y, feature_cols, label_cols
 
 
-def find_train_test_files(dataset_folder):
-    """
-    Find train and test ARFF files in a dataset folder.
-    Handles different naming conventions:
-    - name-train.arff / name-test.arff
-    - nameTrain.arff / nameTest.arff
-    """
-    files = os.listdir(dataset_folder)
-    arff_files = [f for f in files if f.endswith('.arff')]
-    
-    train_file = None
-    test_file = None
-    
-    for f in arff_files:
-        f_lower = f.lower()
-        if 'train' in f_lower:
-            train_file = os.path.join(dataset_folder, f)
-        elif 'test' in f_lower:
-            test_file = os.path.join(dataset_folder, f)
-    
-    return train_file, test_file
-
-
-def find_xml_file(dataset_folder):
-    """Find XML label definition file."""
-    files = os.listdir(dataset_folder)
-    xml_files = [f for f in files if f.endswith('.xml')]
-    if xml_files:
-        return os.path.join(dataset_folder, xml_files[0])
-    return None
-
-
-def run_experiment_realdata(dataset_folder, dataset_name):
+def run_experiment_realdata(arff_path, dataset_name):
     """
     Run prequential evaluation on a real dataset.
     
     Args:
-        dataset_folder: Path to the dataset folder
+        arff_path: Path to the single ARFF file
         dataset_name: Name of the dataset
     
     Returns a dictionary of results.
@@ -165,49 +131,30 @@ def run_experiment_realdata(dataset_folder, dataset_name):
     print(f"Dataset: {dataset_name}")
     print(f"{'='*60}")
     
-    # Find train and test files
-    train_file, test_file = find_train_test_files(dataset_folder)
+    # Load single ARFF file
+    X, Y, feature_names, label_names = load_single_arff(arff_path)
     
-    if train_file is None or test_file is None:
-        raise ValueError(f"Could not find train/test files in {dataset_folder}")
-    
-    print(f"   Train: {os.path.basename(train_file)}")
-    print(f"   Test: {os.path.basename(test_file)}")
-    
-    # Get label names: 1) Known labels, 2) XML, 3) Auto-detect
-    label_names = None
-    
-    # Check known labels first
-    dataset_key = dataset_name.lower()
-    if dataset_key in KNOWN_LABELS:
-        label_names = KNOWN_LABELS[dataset_key]
-        print(f"   Known Labels: {len(label_names)}")
-    else:
-        # Try to get label names from XML
-        xml_file = find_xml_file(dataset_folder)
-        if xml_file:
-            label_names = parse_labels_from_xml(xml_file)
-            if label_names:
-                print(f"   XML Labels: {len(label_names)}")
-    
-    # Load training data
-    X_train, Y_train, feature_names, label_cols = load_real_arff(train_file, label_names)
-    
-    # Load test data with same label columns
-    X_test, Y_test, _, _ = load_real_arff(test_file, label_cols)
-    
-    n_labels = len(label_cols)
+    n_total = len(X)
+    n_labels = len(label_names)
     n_features = len(feature_names)
+    
+    # Split into train/test (70/30)
+    X_train, X_test, Y_train, Y_test = train_test_split(
+        X, Y, test_size=0.3, random_state=42
+    )
+    
     n_train = len(X_train)
     n_test = len(X_test)
     
-    print(f"   Train samples: {n_train}, Test samples: {n_test}")
+    print(f"   Total samples: {n_total}, Train: {n_train}, Test: {n_test}")
     print(f"   Features: {n_features}, Labels: {n_labels}")
     
     # Scale features using training data
     scaler = StandardScaler()
     X_train_scaled = scaler.fit_transform(X_train).tolist()
     X_test_scaled = scaler.transform(X_test).tolist()
+    Y_train = Y_train.tolist()
+    Y_test = Y_test.tolist()
     
     # Initialize model
     np.random.seed(42)
@@ -220,17 +167,25 @@ def run_experiment_realdata(dataset_folder, dataset_name):
         window_size=min(500, n_train // 2)  # Adapt window size to dataset size
     )
     
-    # Batch training on training set
-    model.fit(X_train_scaled, Y_train)
+    # Warmup training (500 samples only)
+    warmup_size = min(500, len(X_train_scaled))
+    model.fit(X_train_scaled[:warmup_size], Y_train[:warmup_size])
     
-    # Prequential evaluation on test set
+    # Continue learning on remaining training samples (no metrics collected)
+    remaining_train = list(zip(X_train_scaled[warmup_size:], Y_train[warmup_size:]))
+    if len(remaining_train) > 0:
+        for x, y_true in tqdm(remaining_train, desc="   Learning (train)"):
+            y_pred = model.predict(x)
+            model.learn_one(x, y_true, y_pred=y_pred)
+    
+    # Prequential evaluation on test set (collect metrics)
     all_y_true = []
     all_y_pred = []
     correct = 0
     drift_count = 0
     prev_lambda = model.lambda_param
     
-    for x, y_true in tqdm(zip(X_test_scaled, Y_test), total=n_test, desc="   Evaluating"):
+    for x, y_true in tqdm(zip(X_test_scaled, Y_test), total=n_test, desc="   Evaluating (test)"):
         # Predict first
         y_pred = model.predict(x)
         all_y_true.append(y_true)
@@ -338,15 +293,14 @@ def main():
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
     
-    # Find all dataset folders in realdata
-    realdata_path = 'dataset/realdata'
-    dataset_folders = [d for d in os.listdir(realdata_path) 
-                       if os.path.isdir(os.path.join(realdata_path, d))]
-    dataset_folders.sort()
+    # Find all ARFF files in datasets folder
+    datasets_path = 'datasets'
+    arff_files = [f for f in os.listdir(datasets_path) if f.endswith('.arff')]
+    arff_files.sort()
     
-    print(f"\nFound {len(dataset_folders)} datasets:")
-    for d in dataset_folders:
-        print(f"   - {d}")
+    print(f"\nFound {len(arff_files)} datasets:")
+    for f in arff_files:
+        print(f"   - {f}")
     
     # Create output file with timestamp
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -354,11 +308,11 @@ def main():
     
     # Run experiments and save after each dataset
     results = []
-    for folder in dataset_folders:
-        dataset_path = os.path.join(realdata_path, folder)
-        dataset_name = folder.replace('-RandomTrainTest-Mulan', '')
+    for arff_file in arff_files:
+        arff_path = os.path.join(datasets_path, arff_file)
+        dataset_name = arff_file.replace('.arff', '')
         try:
-            result = run_experiment_realdata(dataset_path, dataset_name)
+            result = run_experiment_realdata(arff_path, dataset_name)
             results.append(result)
             
             # Save incrementally after each dataset

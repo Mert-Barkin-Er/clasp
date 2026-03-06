@@ -1,18 +1,17 @@
 import numpy as np
 from collections import deque
 from river import drift
-from river.tree import HoeffdingAdaptiveTreeClassifier
 from sklearn.neighbors import NearestNeighbors
 from sklearn.linear_model import SGDClassifier
 from sklearn.preprocessing import StandardScaler
 import hashlib
-from sklearn.neural_network import MLPClassifier
 import warnings
 from sklearn.exceptions import ConvergenceWarning
 from tqdm import tqdm
 
 # Suppress convergence warnings for SGDClassifier in online learning
 warnings.filterwarnings("ignore", category=ConvergenceWarning)
+
 
 class LD3:
     """
@@ -194,7 +193,8 @@ class BaseClassifier:
         raise NotImplementedError
 
 
-def _make_online_binary_clf(random_state: int) -> SGDClassifier:
+def _make_online_binary_clf(random_state: int = 0) -> SGDClassifier:
+    """Create an sklearn SGDClassifier optimized for online learning."""
     return SGDClassifier(
         loss="log_loss",
         penalty="l2",
@@ -202,50 +202,79 @@ def _make_online_binary_clf(random_state: int) -> SGDClassifier:
         learning_rate="optimal",
         fit_intercept=True,
         random_state=random_state,
-        n_jobs=-1
+        max_iter=5,  # Few iterations since we use partial_fit for online learning
+        tol=None,    # Disable early stopping for speed
+        warm_start=True  # Allow incremental refinement
     )
 
+
 class MLHT(BaseClassifier):
+    """
+    Multi-Label Hoeffding Tree (Binary Relevance with SGD).
+    Optimized with sparse label tracking - only trains/predicts active labels.
+    """
     def __init__(self, n_labels):
         super().__init__()
         self.classifier_type = "MLHT"
         self.n_labels = n_labels
         self.classifiers = [_make_online_binary_clf(i) for i in range(n_labels)]
-        self.fitted = [False] * n_labels
+        self.fitted = np.zeros(n_labels, dtype=bool)
+        # Sparse label tracking: only train/predict labels that have appeared
+        self.active_labels = set()  # Labels seen with y=1 at least once
+        self._x_buf = None  # Reusable buffer for input
 
     def fit(self, X, Y):
-        X_arr = np.asarray(X)
-        Y_arr = np.asarray(Y)
-        for k in range(self.n_labels):
+        X_arr = np.asarray(X, dtype=np.float64)
+        Y_arr = np.asarray(Y, dtype=np.int32)
+        # Pre-compute which labels have variance (faster than checking per-label)
+        label_sums = Y_arr.sum(axis=0)
+        n_samples = Y_arr.shape[0]
+        # Labels with at least 1 positive AND at least 1 negative (have variance)
+        trainable = np.where((label_sums > 0) & (label_sums < n_samples))[0]
+        self.active_labels = set(trainable.tolist())
+        
+        # Only train labels with variance
+        for k in trainable:
             yk = Y_arr[:, k]
-            if len(np.unique(yk)) > 1:
-                self.classifiers[k].fit(X_arr, yk)
-                self.fitted[k] = True
+            self.classifiers[k].fit(X_arr, yk)
+            self.fitted[k] = True
 
     def partial_fit(self, x, y):
-        x_arr = np.asarray(x).reshape(1, -1)
-        y_arr = np.asarray(y)
-        for k in range(self.n_labels):
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        y_arr = np.asarray(y, dtype=np.int32)
+        
+        # Fast path: check for new positive labels first
+        new_positives = np.where(y_arr == 1)[0]
+        for k in new_positives:
+            if k not in self.active_labels:
+                self.active_labels.add(k)
+        
+        # Only train active labels (iterate set directly, not all labels)
+        for k in self.active_labels:
             self.classifiers[k].partial_fit(x_arr, [int(y_arr[k])], classes=[0, 1])
             self.fitted[k] = True
 
     def predict(self, x):
-        x_arr = np.asarray(x).reshape(1, -1)
-        out = []
-        for k in range(self.n_labels):
-            out.append(int(self.classifiers[k].predict(x_arr)[0]) if self.fitted[k] else 0)
-        return out
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        out = np.zeros(self.n_labels, dtype=np.int32)
+        # Only predict active labels (others default to 0)
+        for k in self.active_labels:
+            if self.fitted[k]:
+                out[k] = int(self.classifiers[k].predict(x_arr)[0])
+        return out.tolist()
 
     def predict_proba(self, x):
-        x_arr = np.asarray(x).reshape(1, -1)
-        probs = []
-        for k in range(self.n_labels):
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        probs = np.full(self.n_labels, 0.5, dtype=np.float64)  # Default 0.5 for inactive
+        # Only compute probabilities for active labels
+        for k in self.active_labels:
             if self.fitted[k]:
-                p = self.classifiers[k].predict_proba(x_arr)[0]
-                probs.append(float(p[1]) if len(p) == 2 else 0.5)
-            else:
-                probs.append(0.5)
-        return probs
+                try:
+                    p = self.classifiers[k].predict_proba(x_arr)[0]
+                    probs[k] = float(p[1]) if len(p) == 2 else 0.5
+                except:
+                    pass
+        return probs.tolist()
 
 
 class RandomizedClassifierChain(BaseClassifier):
@@ -256,34 +285,26 @@ class RandomizedClassifierChain(BaseClassifier):
         self.chain_order = np.random.permutation(n_labels)
         self.classifiers = [_make_online_binary_clf(10_000 + i) for i in range(n_labels)]
         self.fitted = [False] * n_labels
-
-        # Lazy init once we see feature dimension
-        self.n_features = None
-        self._buf = None  # length = n_features + (n_labels - 1)
+        self.n_features: int = 0
+        self._buf: np.ndarray = np.empty(0, dtype=float)
 
     def _ensure_buf(self, x_1d):
-        if self.n_features is None:
+        if self.n_features == 0:
             self.n_features = int(x_1d.shape[0])
             self._buf = np.empty(self.n_features + self.n_labels - 1, dtype=float)
 
     def fit(self, X, Y):
-        # Batch fit: avoid hstack by building augmented matrices incrementally
         X_arr = np.asarray(X, dtype=float)
         Y_arr = np.asarray(Y, dtype=int)
-
         n, d = X_arr.shape
         self.n_features = d
         self._buf = np.empty(d + self.n_labels - 1, dtype=float)
-
-        # Start with base features
         X_aug = X_arr
         for j, label_idx in enumerate(self.chain_order):
             yj = Y_arr[:, label_idx]
             if len(np.unique(yj)) > 1:
                 self.classifiers[j].fit(X_aug, yj)
                 self.fitted[j] = True
-
-            # Append the next true label column for the next link (one concat per link, not per sample)
             if j < self.n_labels - 1:
                 col = Y_arr[:, self.chain_order[j]].reshape(n, 1)
                 X_aug = np.concatenate([X_aug, col], axis=1)
@@ -292,19 +313,12 @@ class RandomizedClassifierChain(BaseClassifier):
         x_1d = np.asarray(x, dtype=float).ravel()
         y_arr = np.asarray(y, dtype=int).ravel()
         self._ensure_buf(x_1d)
-
-        # Copy features once
         self._buf[:self.n_features] = x_1d
-
-        # Train with TRUE previous labels (standard CC training)
         prev = 0
         for j in range(self.n_labels):
             label_idx = int(self.chain_order[j])
-
             if prev > 0:
-                # Fill previous true chain labels into buffer
                 self._buf[self.n_features:self.n_features + prev] = y_arr[self.chain_order[:prev]]
-
             X_view = self._buf[:self.n_features + prev][None, :]
             self.classifiers[j].partial_fit(X_view, [int(y_arr[label_idx])], classes=[0, 1])
             self.fitted[j] = True
@@ -313,59 +327,49 @@ class RandomizedClassifierChain(BaseClassifier):
     def predict(self, x):
         x_1d = np.asarray(x, dtype=float).ravel()
         self._ensure_buf(x_1d)
-
         self._buf[:self.n_features] = x_1d
-
         preds = [0] * self.n_labels
         prev_hard_chain = np.zeros(self.n_labels, dtype=int)
-
         prev = 0
         for j in range(self.n_labels):
             label_idx = int(self.chain_order[j])
-
             if prev > 0:
                 self._buf[self.n_features:self.n_features + prev] = prev_hard_chain[:prev]
-
             X_view = self._buf[:self.n_features + prev][None, :]
             p = int(self.classifiers[j].predict(X_view)[0]) if self.fitted[j] else 0
-
             preds[label_idx] = p
             prev_hard_chain[prev] = p
             prev += 1
-
         return preds
 
     def predict_proba(self, x):
         x_1d = np.asarray(x, dtype=float).ravel()
         self._ensure_buf(x_1d)
-
         self._buf[:self.n_features] = x_1d
-
         probs = [0.5] * self.n_labels
         prev_hard_chain = np.zeros(self.n_labels, dtype=int)
-
         prev = 0
         for j in range(self.n_labels):
             label_idx = int(self.chain_order[j])
-
             if prev > 0:
                 self._buf[self.n_features:self.n_features + prev] = prev_hard_chain[:prev]
-
             X_view = self._buf[:self.n_features + prev][None, :]
             if self.fitted[j]:
                 p = self.classifiers[j].predict_proba(X_view)[0]
                 p1 = float(p[1]) if len(p) == 2 else 0.5
             else:
                 p1 = 0.5
-
             probs[label_idx] = p1
             prev_hard_chain[prev] = 1 if p1 >= 0.5 else 0
             prev += 1
-
         return probs
 
 
 class BinaryRelevanceEnsemble(BaseClassifier):
+    """
+    Binary Relevance Ensemble with Oza Bagging.
+    Optimized with sparse label tracking - only trains/predicts active labels.
+    """
     def __init__(self, n_labels, n_estimators=3):
         super().__init__()
         self.classifier_type = "BR"
@@ -375,61 +379,82 @@ class BinaryRelevanceEnsemble(BaseClassifier):
             [_make_online_binary_clf(i * 10_000 + j) for j in range(n_estimators)]
             for i in range(n_labels)
         ]
-        self.fitted = [[False] * n_estimators for _ in range(n_labels)]
+        self.fitted = np.zeros((n_labels, n_estimators), dtype=bool)
+        # Sparse label tracking
+        self.active_labels = set()
 
     def fit(self, X, Y):
-        X_arr = np.asarray(X)
-        Y_arr = np.asarray(Y)
+        X_arr = np.asarray(X, dtype=np.float64)
+        Y_arr = np.asarray(Y, dtype=np.int32)
         n = len(X_arr)
-
-        for i in range(self.n_labels):
+        # Pre-compute which labels have variance
+        label_sums = Y_arr.sum(axis=0)
+        trainable = np.where((label_sums > 0) & (label_sums < n))[0]
+        self.active_labels = set(trainable.tolist())
+        
+        # Only train labels with variance (skip bootstrap uniqueness check)
+        for i in trainable:
             yi = Y_arr[:, i]
             for j in range(self.n_estimators):
                 idx = np.random.choice(n, size=n, replace=True)
                 Xb, yb = X_arr[idx], yi[idx]
-                if len(np.unique(yb)) > 1:
+                # Bootstrap sample might still be constant - quick check
+                if yb.sum() > 0 and yb.sum() < n:
                     self.classifiers[i][j].fit(Xb, yb)
-                    self.fitted[i][j] = True
+                    self.fitted[i, j] = True
 
     def partial_fit(self, x, y):
-        x_arr = np.asarray(x).reshape(1, -1)
-        y_arr = np.asarray(y)
-
-        for i in range(self.n_labels):
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        y_arr = np.asarray(y, dtype=np.int32)
+        
+        # Fast path: check for new positive labels first
+        new_positives = np.where(y_arr == 1)[0]
+        for k in new_positives:
+            if k not in self.active_labels:
+                self.active_labels.add(k)
+        
+        # Only train active labels (iterate set directly)
+        for i in self.active_labels:
+            yi = int(y_arr[i])
             for j in range(self.n_estimators):
                 k = np.random.poisson(1)  # Oza bagging
                 for _ in range(k):
-                    self.classifiers[i][j].partial_fit(x_arr, [int(y_arr[i])], classes=[0, 1])
-                    self.fitted[i][j] = True
+                    self.classifiers[i][j].partial_fit(x_arr, [yi], classes=[0, 1])
+                    self.fitted[i, j] = True
 
     def predict(self, x):
-        x_arr = np.asarray(x).reshape(1, -1)
-        out = []
-        for i in range(self.n_labels):
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        out = np.zeros(self.n_labels, dtype=np.int32)
+        # Only predict active labels (others default to 0)
+        for i in self.active_labels:
             votes = 0
             n_valid = 0
             for j in range(self.n_estimators):
-                if self.fitted[i][j]:
+                if self.fitted[i, j]:
                     votes += int(self.classifiers[i][j].predict(x_arr)[0])
                     n_valid += 1
-            out.append(1 if n_valid > 0 and votes > n_valid / 2 else 0)
-        return out
+            if n_valid > 0 and votes > n_valid / 2:
+                out[i] = 1
+        return out.tolist()
 
     def predict_proba(self, x):
-        x_arr = np.asarray(x).reshape(1, -1)
-        out = []
-        for i in range(self.n_labels):
+        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        out = np.full(self.n_labels, 0.5, dtype=np.float64)  # Default 0.5 for inactive
+        # Only compute probabilities for active labels
+        for i in self.active_labels:
             s = 0.0
             n_valid = 0
             for j in range(self.n_estimators):
-                if self.fitted[i][j]:
-                    p = self.classifiers[i][j].predict_proba(x_arr)[0]
-                    s += float(p[1]) if len(p) == 2 else 0.5
-                    n_valid += 1
-            out.append(s / n_valid if n_valid > 0 else 0.5)
-        return out
-
-    
+                if self.fitted[i, j]:
+                    try:
+                        p = self.classifiers[i][j].predict_proba(x_arr)[0]
+                        s += float(p[1]) if len(p) == 2 else 0.5
+                        n_valid += 1
+                    except:
+                        pass
+            if n_valid > 0:
+                out[i] = s / n_valid
+        return out.tolist()
 
 
 class MLDynED:
@@ -491,8 +516,8 @@ class MLDynED:
         self._similarity_cache = {}  # (id1, id2) -> similarity
         self._cache_valid = False
         
-        # Per-label adaptive thresholds (instead of fixed 0.5)
-        self.label_thresholds = [0.5] * n_labels  # Start with 0.5
+        # Per-label adaptive thresholds (lower for multi-label with sparse labels)
+        self.label_thresholds = [0.3] * n_labels  # Start with 0.3 (better for imbalanced)
         self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
         self.threshold_update_freq = 5000  # Update thresholds every K samples (less frequent = faster)
         self._sample_counter = 0
@@ -500,26 +525,28 @@ class MLDynED:
     def _initialize_heterogeneous_pool(self):
         """
         Initialize heterogeneous pool with mix of MLHT (speed/local adaptation) 
-        and RCC (correlation modeling).
+        and BR (robust voting).
+        NOTE: RCC disabled for speed on high-label datasets. To re-enable, restore 
+        the n_rcc section below.
         """
         pool = []
         
-        # Type A: Multi-Label Hoeffding Trees (~40% of pool)
-        n_mlht = int(self.pool_size * 0.4)
+        # Type A: Multi-Label Hoeffding Trees (~70% of pool)
+        n_mlht = int(self.pool_size * 0.7)
         for i in range(n_mlht):
             clf = MLHT(self.n_labels)
             clf.id = f"MLHT_{i}"
             pool.append(clf)
             
-        # Type B: Randomized Classifier Chains (~40% of pool)
-        n_rcc = int(self.pool_size * 0.4)
-        for i in range(n_rcc):
-            clf = RandomizedClassifierChain(self.n_labels)
-            clf.id = f"RCC_{i}"
-            pool.append(clf)
+        # Type B: Randomized Classifier Chains - DISABLED for speed
+        # n_rcc = int(self.pool_size * 0.4)
+        # for i in range(n_rcc):
+        #     clf = RandomizedClassifierChain(self.n_labels)
+        #     clf.id = f"RCC_{i}"
+        #     pool.append(clf)
             
-        # Type C: Binary Relevance Ensembles (~20% of pool)
-        n_br = self.pool_size - n_mlht - n_rcc
+        # Type C: Binary Relevance Ensembles (~30% of pool)
+        n_br = self.pool_size - n_mlht
         for i in range(n_br):
             clf = BinaryRelevanceEnsemble(self.n_labels)
             clf.id = f"BR_{i}"
@@ -638,7 +665,9 @@ class MLDynED:
         #X_balanced, Y_balanced = self.lsh_undersampler.undersample(X, Y)
         
         # Randomly choose classifier type for diversity
-        clf_type = np.random.choice(['MLHT', 'RCC', 'BR'], p=[0.4, 0.4, 0.2])
+        # NOTE: RCC disabled for speed on high-label datasets. To re-enable:
+        # clf_type = np.random.choice(['MLHT', 'RCC', 'BR'], p=[0.4, 0.4, 0.2])
+        clf_type = np.random.choice(['MLHT', 'BR'], p=[0.7, 0.3])
         
         if clf_type == 'MLHT':
             clf = MLHT(self.n_labels)
@@ -656,6 +685,7 @@ class MLDynED:
         """
         Predict labels using probability aggregation from active ensemble.
         Uses per-label adaptive thresholds instead of fixed 0.5.
+        Caches per-classifier probas for efficient use in learn_one.
         
         Args:
             x: Feature vector
@@ -669,25 +699,30 @@ class MLDynED:
         else:
             ensemble = self.active_ensemble
             
-        # Collect probability estimates from ensemble
+        # Collect probability estimates from ensemble (always cache for learn_one)
+        proba_dict = {}  # clf.id -> proba array
         proba_list = []
         for clf in ensemble:
             try:
                 proba = clf.predict_proba(x)
                 proba_list.append(proba)
+                proba_dict[clf.id] = np.array(proba)
             except:
                 continue
+        
+        # Cache for learn_one
+        self._cached_probas = proba_dict
                 
         if len(proba_list) == 0:
             return [0] * self.n_labels
             
-        # Average probabilities across ensemble
+        # Average probabilities across ensemble (vectorized)
         proba_arr = np.array(proba_list)
         avg_proba = np.mean(proba_arr, axis=0)
         
-        # Apply per-label thresholds
-        predictions = [1 if avg_proba[i] >= self.label_thresholds[i] else 0 
-                       for i in range(self.n_labels)]
+        # Apply per-label thresholds (vectorized)
+        thresholds = np.array(self.label_thresholds)
+        predictions = (avg_proba >= thresholds).astype(int).tolist()
         
         return predictions
     
@@ -703,8 +738,8 @@ class MLDynED:
         for l in range(self.n_labels):
             # Prevalence threshold: τ_l = mean(y_l)
             prevalence = np.mean(label_arr[:, l])
-            # Clamp to reasonable range [0.2, 0.8]
-            self.label_thresholds[l] = float(np.clip(prevalence, 0.2, 0.8))
+            # Clamp to reasonable range [0.1, 0.8] - lower minimum for rare labels
+            self.label_thresholds[l] = float(np.clip(prevalence, 0.1, 0.8))
     
     def _optimize_thresholds_f1(self):
         """
@@ -753,8 +788,8 @@ class MLDynED:
         
         current_f1 = calc_micro_f1_fast(thresholds_arr)
         
-        # Coarser threshold search (5 values instead of 7)
-        threshold_candidates = np.array([0.25, 0.4, 0.5, 0.6, 0.75])
+        # Include lower thresholds for sparse multi-label datasets
+        threshold_candidates = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
         new_thresholds = thresholds_arr.copy()
         
         for l in range(self.n_labels):
@@ -775,7 +810,7 @@ class MLDynED:
             self.label_thresholds = new_thresholds.tolist()
 
     def learn_one(self, x, y, y_pred=None):
-        # 1. Use provided prediction or compute it
+        # 1. Use provided prediction or compute it (which also caches)
         if y_pred is None:
             y_pred = self.predict(x)
         hl = self._hamming_loss(y, y_pred)
@@ -788,31 +823,39 @@ class MLDynED:
         if self._sample_counter % self.threshold_update_freq == 0:
             self._optimize_thresholds_f1()
         
-        # 2. Update performance and prediction history
-        # Only track active ensemble (skip pool for speed)
-        for clf in self.active_ensemble:
-            try:
-                clf_pred = clf.predict(x)
-                clf_hl = self._hamming_loss(y, clf_pred)
-                
-                # Performance history (Hamming Loss)
-                if clf.id not in self.classifier_performance:
-                    self.classifier_performance[clf.id] = deque(maxlen=100)
-                self.classifier_performance[clf.id].append(clf_hl)
-                
-                # Prediction history (for behavioral similarity)
-                if clf.id not in self.pred_history:
-                    self.pred_history[clf.id] = deque(maxlen=self.history_size)
-                self.pred_history[clf.id].append(clf_pred)
-                
-                # Error history (y != y_pred, emphasizes co-failures)
-                if clf.id not in self.error_history:
-                    self.error_history[clf.id] = deque(maxlen=self.history_size)
-                error_vec = [1 if yi != pi else 0 for yi, pi in zip(y, clf_pred)]
-                self.error_history[clf.id].append(error_vec)
-                
-            except:
-                continue
+        # 2. Update performance/prediction history using SAMPLED tracking
+        # Only track every 10th sample to reduce overhead by 90%
+        y_arr = np.array(y)
+        if self._sample_counter % 10 == 0:
+            # Use cached probas if available, else compute
+            cached = getattr(self, '_cached_probas', {})
+            for clf in self.active_ensemble:
+                try:
+                    # Use cached proba to derive prediction (threshold at 0.5 for individual clf)
+                    if clf.id in cached:
+                        proba = cached[clf.id]
+                        clf_pred = (proba >= 0.5).astype(int)
+                    else:
+                        clf_pred = np.array(clf.predict(x))
+                    
+                    # Vectorized Hamming Loss
+                    clf_hl = np.mean(y_arr != clf_pred)
+                    
+                    # Performance history (Hamming Loss)
+                    if clf.id not in self.classifier_performance:
+                        self.classifier_performance[clf.id] = deque(maxlen=100)
+                    self.classifier_performance[clf.id].append(clf_hl)
+                    
+                    # Error history (vectorized)
+                    if clf.id not in self.error_history:
+                        self.error_history[clf.id] = deque(maxlen=self.history_size)
+                    self.error_history[clf.id].append((y_arr != clf_pred).astype(int).tolist())
+                    
+                except:
+                    continue
+        
+        # Clear cache to free memory
+        self._cached_probas = {}
         
         # 3. Update Hybrid Drift Detection
         # 3.1 Performance Drift: ADWIN on Hamming Loss
@@ -886,22 +929,29 @@ class MLDynED:
         for clf in tqdm(self.pool, desc="   Training pool"):
             clf.fit(X, Y)
             
-        # Initialize performance tracking
+        # Initialize performance tracking with MINIMAL samples (10 instead of 100)
+        # This is just for initial ML-MMR selection
+        perf_samples = list(zip(X[-10:], Y[-10:]))
         for clf in self.pool:
             self.classifier_performance[clf.id] = deque(maxlen=100)
-            for x, y in zip(X, Y):
-                pred = clf.predict(x)
+            for x, y in perf_samples:
+                # Use simple predict (just binarize proba at 0.5) to avoid caching overhead
+                proba = clf.predict_proba(x)
+                pred = [1 if p >= 0.5 else 0 for p in proba]
                 hl = self._hamming_loss(y, pred)
                 self.classifier_performance[clf.id].append(hl)
                 
         # Initial selection
         self.active_ensemble = self._ml_mmr_selection()
         
-        # Fill data window and label history
-        for x, y in zip(X[-self.window_size:], Y[-self.window_size:]):
-            self.data_window.append((x, y))
-            self.label_history.append(y)
-            self.ld3.update(y)
+        # Fill data window and label history (sample every 10th to speed up)
+        step = max(1, len(X) // self.window_size)
+        for i in range(0, len(X), step):
+            if len(self.data_window) >= self.window_size:
+                break
+            self.data_window.append((X[i], Y[i]))
+            self.label_history.append(Y[i])
+            self.ld3.update(Y[i])
         
-        # Initialize thresholds from training data (F1-optimized)
-        self._optimize_thresholds_f1()
+        # Skip threshold optimization during fit (will be done during learn_one)
+        # self._optimize_thresholds_f1()
