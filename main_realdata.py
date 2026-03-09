@@ -298,6 +298,12 @@ def main():
     arff_files = [f for f in os.listdir(datasets_path) if f.endswith('.arff')]
     arff_files.sort()
     
+    # Start from specific dataset (for resuming)
+    start_from = 'Corel16k001.arff'
+    if start_from in arff_files:
+        start_idx = arff_files.index(start_from)
+        arff_files = arff_files[start_idx:]
+    
     print(f"\nFound {len(arff_files)} datasets:")
     for f in arff_files:
         print(f"   - {f}")

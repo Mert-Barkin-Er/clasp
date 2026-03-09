@@ -1,9 +1,13 @@
+import os
+os.environ["OMP_NUM_THREADS"] = "1"  # Prevent KMeans memory leak on Windows/MKL
+
 import numpy as np
 from collections import deque
 from river import drift
 from sklearn.neighbors import NearestNeighbors
 from sklearn.linear_model import SGDClassifier
 from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
 import hashlib
 import warnings
 from sklearn.exceptions import ConvergenceWarning
@@ -11,6 +15,7 @@ from tqdm import tqdm
 
 # Suppress convergence warnings for SGDClassifier in online learning
 warnings.filterwarnings("ignore", category=ConvergenceWarning)
+warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 
 
 class LD3:
@@ -527,11 +532,12 @@ class MLDynED:
     3. Dynamic Selector - ML-MMR based selection with dynamic λ
     """
     
-    def __init__(self, n_labels, pool_size=50, active_size=10, 
-                 lambda_init=1.0, lambda_delta=0.1, window_size=500):
+    def __init__(self, n_labels, pool_size=50, active_size=10,
+                 lambda_init=1.0, lambda_delta=0.1, window_size=500,
+                 theta=500):
         """
         Initialize ML-DynED.
-        
+
         Args:
             n_labels: Number of labels in multi-label problem
             pool_size: Maximum size of classifier pool (recommended 50-100)
@@ -539,6 +545,7 @@ class MLDynED:
             lambda_init: Initial λ parameter for ML-MMR
             lambda_delta: Step size for λ adjustment
             window_size: Window size for drift detection
+            theta: Number of samples between λ updates and re-selection (Algorithm 1, line 10)
         """
         self.n_labels = n_labels
         self.pool_size = pool_size
@@ -546,18 +553,22 @@ class MLDynED:
         self.lambda_param = lambda_init
         self.lambda_delta = lambda_delta
         self.window_size = window_size
-        
+        self.theta = theta
+
         # Initialize heterogeneous pool
         self.pool = self._initialize_heterogeneous_pool()
         self.active_ensemble = []
-        
-        # Hybrid Drift Detection: ADWIN on Hamming Loss + LD3
-        self.adwin_hl = drift.ADWIN()  # Performance drift on Hamming Loss
-        self.ld3 = LD3(window_size=window_size)  # Correlation drift
-        
-        # Drift recovery counter - prevents λ from recovering too quickly
-        self._drift_recovery_counter = 0
-        
+
+        # Drift Detection: ADWIN on per-sample F1 loss (sensitive to positive-label performance)
+        self.adwin = drift.ADWIN()
+        self.ld3 = LD3(window_size=window_size)  # Correlation drift (optional)
+
+        # λ dynamics: track accuracy at last θ checkpoint (Algorithm 1, lines 10-16)
+        self._acc_at_last_theta = None  # Hamming Score at last checkpoint
+        self._acc_running_sum = 0.0     # Running sum of (1 - HL) since last checkpoint
+        self._acc_running_count = 0     # Count since last checkpoint
+        self._new_component_added = False  # Flag for triggering re-selection
+
         # LSH-based undersampler for class imbalance
         self.lsh_undersampler = LSHUndersampler()
         
@@ -676,53 +687,130 @@ class MLDynED:
         self._similarity_cache[cache_key] = sim
         return sim
     
+    def _compute_prediction_errors(self):
+        """
+        Compute prediction error vectors for all pool classifiers on the
+        sliding window (Algorithm 2, line 5).
+
+        Returns:
+            dict mapping classifier id -> error vector (1-D array of floats)
+        """
+        if len(self.data_window) == 0:
+            return {}
+
+        # Sub-sample window for speed (up to 20 instances)
+        window = list(self.data_window)
+        if len(window) > 20:
+            indices = np.linspace(0, len(window) - 1, 20, dtype=int)
+            window = [window[i] for i in indices]
+
+        # Pre-extract arrays to avoid repeated conversion
+        X_win = [item[0] for item in window]
+        Y_win = [np.array(item[1]) for item in window]
+
+        error_vectors = {}
+        for clf in self.pool:
+            errors = np.empty(len(window))
+            for i, (x, y) in enumerate(zip(X_win, Y_win)):
+                try:
+                    pred = np.array(clf.predict(x))
+                    errors[i] = np.mean(y != pred)
+                except Exception:
+                    errors[i] = 1.0
+            error_vectors[clf.id] = errors
+        return error_vectors
+
+    def _cluster_and_select_candidates(self, cls_s=None):
+        """
+        Algorithm 2 lines 5-8: Cluster pool components into 2 groups by
+        prediction error using K-means, then select top cls_s from each
+        cluster by accuracy.
+
+        Args:
+            cls_s: Number of components to select from each cluster.
+                   Defaults to active_size.
+
+        Returns:
+            candidates: list of classifiers (up to 2 * cls_s)
+            rest: list of remaining classifiers
+        """
+        if cls_s is None:
+            cls_s = self.active_size
+
+        error_vectors = self._compute_prediction_errors()
+
+        # If not enough classifiers or no window data, fall back to full pool
+        if len(error_vectors) < 4:
+            return list(self.pool), []
+
+        # Build error matrix (rows = classifiers, cols = per-sample errors)
+        clf_order = [clf for clf in self.pool if clf.id in error_vectors]
+        error_matrix = np.array([error_vectors[clf.id] for clf in clf_order])
+
+        # K-means with k=2 (paper uses two clusters)
+        kmeans = KMeans(n_clusters=2, n_init=3, max_iter=50, random_state=0)
+        labels = kmeans.fit_predict(error_matrix)
+
+        # Pre-compute relevances for ranking within clusters
+        relevances = {clf.id: self._relevance(clf) for clf in clf_order}
+
+        candidates = []
+        rest = []
+        for cluster_id in range(2):
+            cluster_clfs = [clf for clf, lab in zip(clf_order, labels) if lab == cluster_id]
+            # Sort by accuracy (relevance) descending
+            cluster_clfs.sort(key=lambda c: relevances[c.id], reverse=True)
+            # Select top cls_s from this cluster
+            candidates.extend(cluster_clfs[:cls_s])
+            rest.extend(cluster_clfs[cls_s:])
+
+        return candidates, rest
+
     def _ml_mmr_selection(self):
         """
-        ML-MMR Selection Mechanism (optimized with pre-computed relevance)
+        ML-MMR Selection Mechanism (Algorithm 2, lines 9-10).
+        First clusters pool by prediction error, selects candidates from
+        each cluster, then applies MMR on the candidate set.
         """
-        # Pre-compute all relevances once
-        relevances = {clf.id: self._relevance(clf) for clf in self.pool}
-        
-        # Invalidate similarity cache (will be rebuilt during selection)
+        # Step 1: Cluster & select candidates (Algorithm 2, lines 5-8)
+        candidates, rest = self._cluster_and_select_candidates()
+
+        # Step 2: Pre-compute relevances for candidates
+        relevances = {clf.id: self._relevance(clf) for clf in candidates}
+
+        # Invalidate similarity cache
         self._cache_valid = False
         self._similarity_cache.clear()
-        
+
+        # Step 3: Greedy MMR on candidate set (Eq. 2)
         selected = []
-        candidates = list(self.pool)
-        selected_ids = set()
-        
-        # Pre-compute similarity matrix for top candidates (by relevance)
-        # Only compute for top 50% to save time
-        candidates.sort(key=lambda c: relevances[c.id], reverse=True)
-        top_candidates = candidates[:max(self.active_size * 2, len(candidates) // 2)]
-        
+
         while len(selected) < self.active_size and len(candidates) > 0:
             best_score = -np.inf
-            best_clf = None
             best_idx = -1
-            
+
             for idx, clf in enumerate(candidates):
                 rel = relevances[clf.id]
-                
-                # Calculate max similarity to already selected
+
                 if len(selected) == 0:
                     max_sim = 0.0
                 else:
-                    # Only compute similarity to selected (not all)
                     max_sim = max(self._similarity(clf, s) for s in selected)
-                
+
                 score = self.lambda_param * rel - (1 - self.lambda_param) * max_sim
-                
+
                 if score > best_score:
                     best_score = score
-                    best_clf = clf
                     best_idx = idx
-                    
-            if best_clf is not None:
-                selected.append(best_clf)
-                selected_ids.add(best_clf.id)
-                candidates.pop(best_idx)  # Faster than remove()
-        
+
+            if best_idx >= 0:
+                selected.append(candidates.pop(best_idx))
+            else:
+                break
+
+        # Remaining candidates + rest go back to reserve pool (Algorithm 2, line 10)
+        # (pool already contains them, so nothing to move)
+
         self._cache_valid = True
         return selected
     
@@ -882,109 +970,107 @@ class MLDynED:
         # 1. Use provided prediction or compute it (which also caches)
         if y_pred is None:
             y_pred = self.predict(x)
-        hl = self._hamming_loss(y, y_pred)
-        
+
+        # Compute per-sample F1 (used for both ADWIN and λ dynamics)
+        y_t = np.array(y)
+        y_p = np.array(y_pred)
+        tp = np.sum((y_t == 1) & (y_p == 1))
+        fp = np.sum((y_t == 0) & (y_p == 1))
+        fn = np.sum((y_t == 1) & (y_p == 0))
+        if (tp + fp + fn) == 0:
+            sample_f1 = 1.0  # No positive labels and no positive predictions — perfect
+        else:
+            sample_f1 = (2 * tp) / (2 * tp + fp + fn)
+
         # Track label history for threshold adaptation
         self.label_history.append(y)
         self._sample_counter += 1
-        
+
         # Periodically update thresholds (F1-optimized)
         if self._sample_counter % self.threshold_update_freq == 0:
             self._optimize_thresholds_f1()
-        
+
         # 2. Update performance/prediction history using SAMPLED tracking
         # Only track every 10th sample to reduce overhead by 90%
-        y_arr = np.array(y)
         if self._sample_counter % 10 == 0:
-            # Use cached probas if available, else compute
             cached = getattr(self, '_cached_probas', {})
             for clf in self.active_ensemble:
                 try:
-                    # Use cached proba to derive prediction (threshold at 0.5 for individual clf)
                     if clf.id in cached:
                         proba = cached[clf.id]
                         clf_pred = (proba >= 0.5).astype(int)
                     else:
                         clf_pred = np.array(clf.predict(x))
-                    
-                    # Vectorized Hamming Loss
-                    clf_hl = np.mean(y_arr != clf_pred)
-                    
-                    # Performance history (Hamming Loss)
+
+                    clf_hl = np.mean(y_t != clf_pred)
+
                     if clf.id not in self.classifier_performance:
                         self.classifier_performance[clf.id] = deque(maxlen=100)
                     self.classifier_performance[clf.id].append(clf_hl)
-                    
-                    # Error history (vectorized)
+
                     if clf.id not in self.error_history:
                         self.error_history[clf.id] = deque(maxlen=self.history_size)
-                    self.error_history[clf.id].append((y_arr != clf_pred).astype(int).tolist())
-                    
+                    self.error_history[clf.id].append((y_t != clf_pred).astype(int).tolist())
                 except:
                     continue
-        
+
         # Clear cache to free memory
         self._cached_probas = {}
-        
-        # 3. Update Hybrid Drift Detection
-        # 3.1 Performance Drift: ADWIN on Hamming Loss
-        self.adwin_hl.update(hl)
-        
-        # 3.2 Correlation Drift: LD3 on label dependencies - DISABLED for speed
-        # self.ld3.update(y)
-        
+
+        # 3. Update Drift Detection (ADWIN on per-sample F1 loss)
+        self.adwin.update(1.0 - sample_f1)  # type: ignore[arg-type]
+
         # Store instance in window
         self.data_window.append((x, y))
-        
-        # 4. Check for DRIFT STATE: ADWIN only (LD3 disabled)
-        drift_detected = self.adwin_hl.drift_detected  # or self.ld3.drift_detected
-        
+
+        # 4. Accumulate F1 for λ dynamics (Algorithm 1, lines 10-16)
+        self._acc_running_sum += sample_f1
+        self._acc_running_count += 1
+
+        # 5. Check for drift: if detected, generate new classifier and add to pool
+        drift_detected = self.adwin.drift_detected
         if drift_detected:
-            # DRIFT STATE: Reduce λ to increase diversity exploration
-            self.lambda_param = max(0.0, self.lambda_param - self.lambda_delta)
-            self._drift_recovery_counter = 200  # Stay in drift-recovery mode for 200 samples
-            
-            # Generate new classifier trained on current window with LSH undersampling
             if len(self.data_window) >= 50:
                 X_window = [item[0] for item in self.data_window]
                 Y_window = [item[1] for item in self.data_window]
                 new_clf = self._train_new_classifier(X_window, Y_window)
-                
-                # Add to pool (remove oldest if full)
+
+                # Add to pool (remove least relevant if full)
                 if len(self.pool) >= self.pool_size:
-                    # Remove least relevant classifier
                     self.pool.sort(key=lambda c: self._relevance(c))
                     self.pool.pop(0)
                 self.pool.append(new_clf)
-            
-            # Re-run ML-MMR selection
+                self._new_component_added = True
+
+        # 6. Every θ samples OR when a new component was added:
+        #    update λ based on intensity of accuracy change, then re-select (Algorithm 1, lines 10-18)
+        if self._acc_running_count >= self.theta or self._new_component_added:
+            current_acc = self._acc_running_sum / self._acc_running_count
+
+            if self._acc_at_last_theta is not None:
+                # I = intensity of accuracy change (Algorithm 1, line 11)
+                intensity = current_acc - self._acc_at_last_theta
+                if intensity >= 0:
+                    # Accuracy improving or stable → increase λ (favor relevance)
+                    self.lambda_param = min(1.0, self.lambda_param + self.lambda_delta)
+                else:
+                    # Accuracy declining → decrease λ (favor diversity)
+                    self.lambda_param = max(0.0, self.lambda_param - self.lambda_delta)
+
+            self._acc_at_last_theta = current_acc
+            self._acc_running_sum = 0.0
+            self._acc_running_count = 0
+            self._new_component_added = False
+
+            # Re-select active ensemble (Algorithm 2)
             self.active_ensemble = self._ml_mmr_selection()
-            
-            # Reset LD3 reference - DISABLED
-            # self.ld3.reset()
-            
-        else:
-            # STABLE STATE: Slowly increase λ (favor accuracy)
-            # Only recover λ after drift recovery period
-            if not hasattr(self, '_drift_recovery_counter'):
-                self._drift_recovery_counter = 0
-            
-            if self._drift_recovery_counter > 0:
-                self._drift_recovery_counter -= 1
-            else:
-                # Very slow recovery: 0.0001 per sample (7000 samples to go from 0.3 to 1.0)
-                self.lambda_param = min(1.0, self.lambda_param + self.lambda_delta * 0.001)
-            
-            # Train active ensemble incrementally
-            for clf in self.active_ensemble:
-                try:
-                    clf.partial_fit(x, y)
-                except:
-                    continue
-                    
-            # Periodic selection update
-            if np.random.random() < 0.01:  # 1% chance each iteration
-                self.active_ensemble = self._ml_mmr_selection()
+
+        # 7. Train active ensemble incrementally (Algorithm 1, line 6)
+        for clf in self.active_ensemble:
+            try:
+                clf.partial_fit(x, y)
+            except:
+                continue
     
     def fit(self, X, Y):
         """
