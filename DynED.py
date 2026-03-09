@@ -21,92 +21,192 @@ warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 class LD3:
     """
     Label Dependency Drift Detector (LD3)
-    Detects drift in label correlation structure for multi-label streams.
+
+    Faithful implementation of Algorithm 1 from Gulcan & Can (2023),
+    "Unsupervised concept drift detection for multi-label data streams."
+
+    Pipeline per check:
+      1. Maintain two windows W_new, W_old of predicted label vectors.
+         When W_new is full, evicted elements flow into W_old.
+      2. Compute co-occurrence matrices from each window (diagonal zeroed).
+      3. Per-label local ranking (competition/min ranking for ties).
+      4. Reciprocal Rank Fusion → global ranking per window (Eq. 2).
+      5. WS coefficient between the two global rankings (Eq. 3).
+      6. Accumulate WS values in W_corr; apply three-sigma rule to
+         count anomalies.  If count > L → drift.
+      7. On drift, clear all three windows.
+
+    Uses *predicted* labels (unsupervised).  Complexity per check: O(w·n²)
+    where w = window size, n = number of labels.
     """
-    def __init__(self, window_size=500, threshold=0.3):
+
+    def __init__(self, window_size=500, t=3.0, L=5, check_interval=50):
+        """
+        Args:
+            window_size: Size of W_new and W_old (w in the paper)
+            t: Standard deviation multiplier for three sigma rule
+            L: Anomaly count threshold before drift is declared
+            check_interval: Run full drift check every N samples
+        """
         self.window_size = window_size
-        self.threshold = threshold  # Increased from 0.1 to reduce false drift detection
-        self.reference_window = deque(maxlen=window_size)
-        self.current_window = deque(maxlen=window_size)
-        self.reference_cooccurrence = None
+        self.t = t
+        self.L = L
+        self.check_interval = check_interval
+
+        self.w_new = deque(maxlen=window_size)
+        self.w_old = deque(maxlen=window_size)
+        self.w_corr = deque(maxlen=window_size)
+
         self.drift_detected = False
-        
-    def _compute_cooccurrence_matrix(self, labels_list):
-        """Calculate Label Co-occurrence Matrix for a window."""
-        if len(labels_list) == 0:
-            return None
-        n_labels = len(labels_list[0])
-        cooccurrence = np.zeros((n_labels, n_labels))
-        for labels in labels_list:
-            labels = np.array(labels)
-            cooccurrence += np.outer(labels, labels)
-        # Normalize
-        cooccurrence = cooccurrence / len(labels_list)
-        return cooccurrence
-    
-    def _cooccurrence_to_ranking(self, cooccurrence):
-        """Convert correlation strengths into a ranking per label."""
-        if cooccurrence is None:
-            return None
-        n_labels = cooccurrence.shape[0]
-        rankings = []
-        for i in range(n_labels):
-            # Get correlation values for label i (excluding self)
-            correlations = cooccurrence[i].copy()
-            correlations[i] = -np.inf  # Exclude self
-            # Rank by correlation strength (descending)
-            ranking = np.argsort(-correlations)
-            rankings.append(ranking)
+        self._samples_since_check = 0
+
+    # ------------------------------------------------------------------
+    # Core computational steps
+    # ------------------------------------------------------------------
+
+    def _compute_cooccurrence(self, window):
+        """Co-occurrence matrix with diagonal zeroed (Alg. 1, lines 10-11)."""
+        Y = np.array(list(window), dtype=np.float64)
+        M = Y.T @ Y
+        np.fill_diagonal(M, 0.0)
+        return M
+
+    def _local_rankings(self, M):
+        """
+        Per-label local ranking using competition (min) ranking.
+        Returns (n, n) matrix: rankings[i, j] = rank of label j in
+        label i's local ranking (1 = most co-occurring).
+        """
+        n = M.shape[0]
+        rankings = np.empty((n, n), dtype=np.float64)
+        for i in range(n):
+            row = M[i].copy()
+            row[i] = -np.inf                       # exclude self
+            order = np.argsort(-row)                # descending
+            sorted_vals = row[order]
+            # Competition ranking: ties share the lowest (best) rank
+            ranks_at_pos = np.empty(n, dtype=np.float64)
+            ranks_at_pos[0] = 1.0
+            for j in range(1, n):
+                if sorted_vals[j] == sorted_vals[j - 1]:
+                    ranks_at_pos[j] = ranks_at_pos[j - 1]
+                else:
+                    ranks_at_pos[j] = float(j + 1)
+            # Scatter back to original label order
+            ranks = np.empty(n, dtype=np.float64)
+            ranks[order] = ranks_at_pos
+            rankings[i] = ranks
         return rankings
-    
-    def _rank_fusion_distance(self, ranking1, ranking2):
-        """Measure distance between two ranking structures using rank fusion."""
-        if ranking1 is None or ranking2 is None:
-            return 0.0
-        total_distance = 0.0
-        n_labels = len(ranking1)
-        for i in range(n_labels):
-            # Kendall tau-like distance for each label's ranking
-            r1, r2 = ranking1[i], ranking2[i]
-            # Count inversions
-            inversions = 0
-            for j in range(len(r1)):
-                for k in range(j + 1, len(r1)):
-                    if (r1[j] < r1[k]) != (r2[j] < r2[k]):
-                        inversions += 1
-            max_inversions = len(r1) * (len(r1) - 1) / 2
-            total_distance += inversions / max_inversions if max_inversions > 0 else 0
-        return total_distance / n_labels
-    
-    def update(self, y):
-        """Update detector with new label vector."""
-        self.current_window.append(y)
-        
-        # Initialize reference window
-        if self.reference_cooccurrence is None and len(self.current_window) >= self.window_size:
-            self.reference_cooccurrence = self._compute_cooccurrence_matrix(list(self.current_window))
-            self.reference_window = deque(self.current_window, maxlen=self.window_size)
+
+    def _reciprocal_rank_fusion(self, local_ranks):
+        """
+        Eq. 2: r_i = 1 / Σ_{j≠i} (1 / local_ranks[j, i])
+        Lower r_i ⇒ more influential label.
+        """
+        inv_ranks = 1.0 / local_ranks               # (n, n)
+        col_sums = np.sum(inv_ranks, axis=0)         # sum each column
+        diag = np.diag(inv_ranks)                    # self-contribution
+        global_scores = 1.0 / (col_sums - diag)      # exclude self
+        return global_scores
+
+    def _global_ranking_positions(self, global_scores):
+        """Convert global scores to rank positions (1 = most influential)."""
+        order = np.argsort(global_scores)            # ascending
+        positions = np.empty(len(global_scores), dtype=np.float64)
+        positions[order] = np.arange(1, len(global_scores) + 1, dtype=np.float64)
+        return positions
+
+    def _ws_coefficient(self, R_new, R_old):
+        """
+        Eq. 3 – weighted Spearman (WS) coefficient.
+        Returns value in [-1, 1];  1 = identical rankings.
+        """
+        n = len(R_new)
+        if n <= 1:
+            return 1.0
+        weights = np.power(2.0, -R_new)
+        diffs = np.abs(R_new - R_old)
+        max_dists = np.maximum(np.abs(1.0 - R_new), np.abs(float(n) - R_new))
+        max_dists = np.maximum(max_dists, 1e-10)     # avoid div-by-zero
+        C = 1.0 - np.sum(weights * diffs / max_dists)
+        return float(C)
+
+    def _count_anomalies(self):
+        """Three-sigma rule (left-tailed): count values < μ − t·σ."""
+        if len(self.w_corr) < 10:
+            return 0
+        values = np.array(self.w_corr)
+        mu = np.mean(values)
+        sigma = np.std(values)
+        if sigma < 1e-10:
+            return 0
+        threshold = mu - self.t * sigma
+        return int(np.sum(values < threshold))
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def update(self, y_pred):
+        """
+        Feed one predicted label vector.
+
+        Windows are always updated; the expensive drift computation
+        only runs every *check_interval* samples.
+        """
+        # Alg. 1, line 3: insert into W_new; capture evicted element
+        evicted = None
+        if len(self.w_new) == self.window_size:
+            evicted = self.w_new[0]
+        self.w_new.append(list(y_pred))
+
+        # Alg. 1, line 4: evicted element flows into W_old
+        if evicted is not None:
+            self.w_old.append(evicted)
+
+        # Periodic full check for efficiency
+        self._samples_since_check += 1
+        if self._samples_since_check < self.check_interval:
             return
-        
-        # Check for drift when window is full
-        if len(self.current_window) >= self.window_size and self.reference_cooccurrence is not None:
-            current_cooccurrence = self._compute_cooccurrence_matrix(list(self.current_window))
-            
-            ref_ranking = self._cooccurrence_to_ranking(self.reference_cooccurrence)
-            curr_ranking = self._cooccurrence_to_ranking(current_cooccurrence)
-            
-            distance = self._rank_fusion_distance(ref_ranking, curr_ranking)
-            
-            if distance > self.threshold:
-                self.drift_detected = True
-                # Update reference to current
-                self.reference_cooccurrence = current_cooccurrence
-            else:
-                self.drift_detected = False
-    
+        self._samples_since_check = 0
+
+        # Alg. 1, line 5: both windows must be full
+        if len(self.w_new) < self.window_size or len(self.w_old) < self.window_size:
+            return
+
+        # --- expensive section (runs every check_interval samples) ---
+
+        # Co-occurrence matrices  (lines 10-11)
+        M_new = self._compute_cooccurrence(self.w_new)
+        M_old = self._compute_cooccurrence(self.w_old)
+
+        # Local rankings → reciprocal rank fusion → global ranking positions
+        R_new = self._global_ranking_positions(
+            self._reciprocal_rank_fusion(self._local_rankings(M_new)))
+        R_old = self._global_ranking_positions(
+            self._reciprocal_rank_fusion(self._local_rankings(M_old)))
+
+        # WS coefficient  (line 14)
+        C = self._ws_coefficient(R_new, R_old)
+        self.w_corr.append(C)
+
+        # Three-sigma rule + anomaly count  (lines 17-19)
+        anomaly_count = self._count_anomalies()
+
+        if anomaly_count > self.L:
+            self.drift_detected = True
+            # Alg. 1, line 19: clear all windows on drift
+            self.w_new.clear()
+            self.w_old.clear()
+            self.w_corr.clear()
+        else:
+            self.drift_detected = False
+
     def reset(self):
-        """Reset the reference window after drift handling."""
-        self.reference_cooccurrence = self._compute_cooccurrence_matrix(list(self.current_window))
+        """Reset all windows."""
+        self.w_new.clear()
+        self.w_old.clear()
+        self.w_corr.clear()
 
 
 class LSHUndersampler:
@@ -528,7 +628,7 @@ class MLDynED:
     
     Architecture composed of three interacting modules:
     1. Ensemble Pool (Base Learners) - Heterogeneous pool of MLHT, MLkNN, BR classifiers
-    2. Drift Detection System - Hybrid: ADWIN on Hamming Loss + LD3 for correlation drift
+    2. Drift Detection System - Hybrid: ADWIN on F1 Loss + LD3 for label correlation drift
     3. Dynamic Selector - ML-MMR based selection with dynamic λ
     """
     
@@ -559,9 +659,10 @@ class MLDynED:
         self.pool = self._initialize_heterogeneous_pool()
         self.active_ensemble = []
 
-        # Drift Detection: ADWIN on per-sample F1 loss (sensitive to positive-label performance)
+        # Drift Detection: ADWIN on per-sample F1 loss + LD3 on label correlations
         self.adwin = drift.ADWIN()
-        self.ld3 = LD3(window_size=window_size)  # Correlation drift (optional)
+        self.ld3 = LD3(window_size=window_size, t=3.0, L=5,
+                       check_interval=max(50, window_size // 10))
 
         # λ dynamics: track accuracy at last θ checkpoint (Algorithm 1, lines 10-16)
         self._acc_at_last_theta = None  # Hamming Score at last checkpoint
@@ -1017,8 +1118,9 @@ class MLDynED:
         # Clear cache to free memory
         self._cached_probas = {}
 
-        # 3. Update Drift Detection (ADWIN on per-sample F1 loss)
+        # 3. Update Drift Detection (ADWIN on per-sample F1 loss + LD3 on label correlations)
         self.adwin.update(1.0 - sample_f1)  # type: ignore[arg-type]
+        self.ld3.update(y_pred)  # LD3 uses predicted labels (unsupervised)
 
         # Store instance in window
         self.data_window.append((x, y))
@@ -1027,8 +1129,10 @@ class MLDynED:
         self._acc_running_sum += sample_f1
         self._acc_running_count += 1
 
-        # 5. Check for drift: if detected, generate new classifier and add to pool
-        drift_detected = self.adwin.drift_detected
+        # 5. Check for drift: ADWIN (loss-based) OR LD3 (label correlation-based)
+        drift_detected = self.adwin.drift_detected or self.ld3.drift_detected
+        if self.ld3.drift_detected:
+            self.ld3.drift_detected = False  # Reset after consuming
         if drift_detected:
             if len(self.data_window) >= 50:
                 X_window = [item[0] for item in self.data_window]
@@ -1106,7 +1210,6 @@ class MLDynED:
                 break
             self.data_window.append((X[i], Y[i]))
             self.label_history.append(Y[i])
-            # self.ld3.update(Y[i])  # LD3 disabled
         
         # Skip threshold optimization during fit (will be done during learn_one)
         # self._optimize_thresholds_f1()
