@@ -567,59 +567,36 @@ class MLkNNClassifier(BaseClassifier):
     Multi-Label k-Nearest Neighbors for online learning.
     Uses a sliding window buffer for streaming scenarios.
     """
-    def __init__(self, n_labels, k=5, window_size=500):
+class MLSAkNNClassifier(BaseClassifier):
+    """
+    Wrapper for MLSAkNN for ensemble compatibility.
+    """
+    def __init__(self, n_labels, max_window_size=500, min_window_size=50, penalty=1.0, reduction_ratio=0.5, metric='subset_accuracy', k_history_size=100):
         super().__init__()
-        self.classifier_type = "MLkNN"
+        self.classifier_type = "MLSAkNN"
         self.n_labels = n_labels
-        self.k = k
-        self.window_size = window_size
-        self.X_buffer = deque(maxlen=window_size)
-        self.Y_buffer = deque(maxlen=window_size)
-        self.nn_model = NearestNeighbors(n_neighbors=k, algorithm='ball_tree')
-        self._fitted = False
-        self._refit_interval = 50  # Refit every N samples
-        self._samples_since_refit = 0
+        from MLSAkNN import MLSAkNN
+        self.model = MLSAkNN(
+            max_window_size=max_window_size,
+            min_window_size=min_window_size,
+            penalty=penalty,
+            reduction_ratio=reduction_ratio,
+            metric=metric,
+            k_history_size=k_history_size
+        )
 
     def fit(self, X, Y):
-        """Initial batch training."""
         for x, y in zip(X, Y):
-            self.X_buffer.append(np.array(x))
-            self.Y_buffer.append(np.array(y))
-        if len(self.X_buffer) >= self.k:
-            self.nn_model.fit(np.array(self.X_buffer))
-            self._fitted = True
+            self.model.partial_fit(x, y)
 
     def partial_fit(self, x, y):
-        """Add new sample to buffer and refit periodically."""
-        self.X_buffer.append(np.array(x))
-        self.Y_buffer.append(np.array(y))
-        self._samples_since_refit += 1
-        # Refit periodically to balance speed vs recency
-        if len(self.X_buffer) >= self.k and self._samples_since_refit >= self._refit_interval:
-            self.nn_model.fit(np.array(self.X_buffer))
-            self._fitted = True
-            self._samples_since_refit = 0
+        self.model.partial_fit(x, y)
 
     def predict(self, x):
-        """Predict via majority vote of k neighbors."""
-        if not self._fitted or len(self.X_buffer) < self.k:
-            return [0] * self.n_labels
-        x_arr = np.array(x).reshape(1, -1)
-        _, indices = self.nn_model.kneighbors(x_arr)
-        Y_arr = np.array(self.Y_buffer)
-        neighbor_labels = Y_arr[indices[0]]
-        # Majority vote per label
-        return (np.mean(neighbor_labels, axis=0) >= 0.5).astype(int).tolist()
+        return self.model.predict(x)
 
     def predict_proba(self, x):
-        """Return label probabilities from neighbor votes."""
-        if not self._fitted or len(self.X_buffer) < self.k:
-            return [0.5] * self.n_labels
-        x_arr = np.array(x).reshape(1, -1)
-        _, indices = self.nn_model.kneighbors(x_arr)
-        Y_arr = np.array(self.Y_buffer)
-        neighbor_labels = Y_arr[indices[0]]
-        return np.mean(neighbor_labels, axis=0).tolist()
+        return self.model.predict_proba(x)
 
 
 class MLDynED:
@@ -627,7 +604,7 @@ class MLDynED:
     Multi-Label Dynamic Ensemble Diversity (ML-DynED)
     
     Architecture composed of three interacting modules:
-    1. Ensemble Pool (Base Learners) - Heterogeneous pool of MLHT, MLkNN, BR classifiers
+    1. Ensemble Pool (Base Learners) - Heterogeneous pool of MLHT and MLSAkNN classifiers
     2. Drift Detection System - Hybrid: ADWIN on F1 Loss + LD3 for label correlation drift
     3. Dynamic Selector - ML-MMR based selection with dynamic λ
     """
@@ -696,41 +673,27 @@ class MLDynED:
         
     def _initialize_heterogeneous_pool(self):
         """
-        Initialize heterogeneous pool with mix of MLHT (speed/local adaptation),
-        MLkNN (instance-based learning), and BR (robust voting).
-        NOTE: RCC disabled for speed on high-label datasets. To re-enable, restore 
-        the n_rcc section below.
+        Initialize heterogeneous pool with two genuinely diverse algorithm families:
+        - MLHT (linear SGD-based Binary Relevance) for speed and local adaptation
+        - MLSAkNN (self-adjusting kNN) for instance-based learning with adaptive k,
+          punitive removal, per-label enabling, and self-adjusting window
         """
         pool = []
-        
+
         # Type A: Multi-Label Hoeffding Trees (~50% of pool)
         n_mlht = int(self.pool_size * 0.5)
         for i in range(n_mlht):
             clf = MLHT(self.n_labels)
             clf.id = f"MLHT_{i}"
             pool.append(clf)
-        
-        # Type B: MLkNN classifiers (~30% of pool)
-        n_knn = int(self.pool_size * 0.3)
+
+        # Type B: MLSAkNN classifiers (~50% of pool)
+        n_knn = self.pool_size - n_mlht
         for i in range(n_knn):
-            clf = MLkNNClassifier(self.n_labels, k=5, window_size=self.window_size)
-            clf.id = f"MLkNN_{i}"
+            clf = MLSAkNNClassifier(self.n_labels, max_window_size=self.window_size)
+            clf.id = f"MLSAkNN_{i}"
             pool.append(clf)
-            
-        # Type C: Randomized Classifier Chains - DISABLED for speed
-        # n_rcc = int(self.pool_size * 0.2)
-        # for i in range(n_rcc):
-        #     clf = RandomizedClassifierChain(self.n_labels)
-        #     clf.id = f"RCC_{i}"
-        #     pool.append(clf)
-            
-        # Type D: Binary Relevance Ensembles (~20% of pool)
-        n_br = self.pool_size - n_mlht - n_knn
-        for i in range(n_br):
-            clf = BinaryRelevanceEnsemble(self.n_labels)
-            clf.id = f"BR_{i}"
-            pool.append(clf)
-            
+
         return pool
     
     def _hamming_loss(self, y_true, y_pred):
@@ -920,19 +883,13 @@ class MLDynED:
         # Apply LSH-based undersampling to handle class imbalance
         #X_balanced, Y_balanced = self.lsh_undersampler.undersample(X, Y)
         
-        # Randomly choose classifier type for diversity
-        # NOTE: RCC disabled for speed on high-label datasets. To re-enable:
-        # clf_type = np.random.choice(['MLHT', 'RCC', 'MLkNN', 'BR'], p=[0.3, 0.2, 0.3, 0.2])
-        clf_type = np.random.choice(['MLHT', 'MLkNN', 'BR'], p=[0.5, 0.3, 0.2])
-        
+        # Randomly choose classifier type for diversity (50/50 MLHT/MLSAkNN)
+        clf_type = np.random.choice(['MLHT', 'MLSAkNN'], p=[0.5, 0.5])
+
         if clf_type == 'MLHT':
             clf = MLHT(self.n_labels)
-        elif clf_type == 'MLkNN':
-            clf = MLkNNClassifier(self.n_labels, k=5, window_size=self.window_size)
-        elif clf_type == 'RCC':
-            clf = RandomizedClassifierChain(self.n_labels)
         else:
-            clf = BinaryRelevanceEnsemble(self.n_labels)
+            clf = MLSAkNNClassifier(self.n_labels, max_window_size=self.window_size)
             
         clf.id = f"{clf_type}_{len(self.pool)}"
         clf.fit(X, Y)
