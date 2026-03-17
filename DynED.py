@@ -370,13 +370,13 @@ class MLHT(BaseClassifier):
 
     def predict_proba(self, x):
         x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
-        probs = np.full(self.n_labels, 0.5, dtype=np.float64)  # Default 0.5 for inactive
+        probs = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
         # Only compute probabilities for active labels
         for k in self.active_labels:
             if self.fitted[k]:
                 try:
                     p = self.classifiers[k].predict_proba(x_arr)[0]
-                    probs[k] = float(p[1]) if len(p) == 2 else 0.5
+                    probs[k] = float(p[1]) if len(p) == 2 else 0.0
                 except:
                     pass
         return probs.tolist()
@@ -451,7 +451,7 @@ class RandomizedClassifierChain(BaseClassifier):
         x_1d = np.asarray(x, dtype=float).ravel()
         self._ensure_buf(x_1d)
         self._buf[:self.n_features] = x_1d
-        probs = [0.5] * self.n_labels
+        probs = [0.0] * self.n_labels
         prev_hard_chain = np.zeros(self.n_labels, dtype=int)
         prev = 0
         for j in range(self.n_labels):
@@ -461,9 +461,9 @@ class RandomizedClassifierChain(BaseClassifier):
             X_view = self._buf[:self.n_features + prev][None, :]
             if self.fitted[j]:
                 p = self.classifiers[j].predict_proba(X_view)[0]
-                p1 = float(p[1]) if len(p) == 2 else 0.5
+                p1 = float(p[1]) if len(p) == 2 else 0.0
             else:
-                p1 = 0.5
+                p1 = 0.0
             probs[label_idx] = p1
             prev_hard_chain[prev] = 1 if p1 >= 0.5 else 0
             prev += 1
@@ -544,7 +544,7 @@ class BinaryRelevanceEnsemble(BaseClassifier):
 
     def predict_proba(self, x):
         x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
-        out = np.full(self.n_labels, 0.5, dtype=np.float64)  # Default 0.5 for inactive
+        out = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
         # Only compute probabilities for active labels
         for i in self.active_labels:
             s = 0.0
@@ -553,7 +553,7 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                 if self.fitted[i, j]:
                     try:
                         p = self.classifiers[i][j].predict_proba(x_arr)[0]
-                        s += float(p[1]) if len(p) == 2 else 0.5
+                        s += float(p[1]) if len(p) == 2 else 0.0
                         n_valid += 1
                     except:
                         pass
@@ -642,8 +642,8 @@ class MLDynED:
                        check_interval=max(50, window_size // 10))
 
         # λ dynamics: track accuracy at last θ checkpoint (Algorithm 1, lines 10-16)
-        self._acc_at_last_theta = None  # Hamming Score at last checkpoint
-        self._acc_running_sum = 0.0     # Running sum of (1 - HL) since last checkpoint
+        self._acc_at_last_theta = None  # Subset accuracy at last checkpoint
+        self._acc_running_sum = 0.0     # Running sum of subset accuracy since last checkpoint
         self._acc_running_count = 0     # Count since last checkpoint
         self._new_component_added = False  # Flag for triggering re-selection
 
@@ -654,7 +654,7 @@ class MLDynED:
         self.data_window = deque(maxlen=window_size)
         
         # Performance tracking
-        self.classifier_performance = {}  # Maps classifier id to recent Hamming Loss
+        self.classifier_performance = {}  # Maps classifier id to recent subset accuracy
         
         # Prediction history for behavioral similarity (prediction-based redundancy)
         self.pred_history = {}  # Maps classifier id to deque of recent predictions
@@ -665,10 +665,10 @@ class MLDynED:
         self._similarity_cache = {}  # (id1, id2) -> similarity
         self._cache_valid = False
         
-        # Per-label adaptive thresholds (lower for multi-label with sparse labels)
-        self.label_thresholds = [0.3] * n_labels  # Start with 0.3 (better for imbalanced)
+        # Per-label adaptive thresholds — start at 0.5 (natural decision boundary)
+        self.label_thresholds = [0.5] * n_labels
         self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
-        self.threshold_update_freq = 5000  # Update thresholds every K samples (less frequent = faster)
+        self.threshold_update_freq = max(100, window_size)  # Update thresholds every window_size samples
         self._sample_counter = 0
         
     def _initialize_heterogeneous_pool(self):
@@ -696,27 +696,30 @@ class MLDynED:
 
         return pool
     
-    def _hamming_loss(self, y_true, y_pred):
-        """Calculate Hamming Loss between true and predicted labels."""
-        y_true = np.array(y_true)
-        y_pred = np.array(y_pred)
-        return np.mean(y_true != y_pred)
-    
+    def _example_f1(self, y_true, y_pred):
+        """Per-example F1: 2*|y_true ∩ y_pred| / (|y_true| + |y_pred|)."""
+        y_true = np.asarray(y_true)
+        y_pred = np.asarray(y_pred)
+        tp = np.sum((y_true == 1) & (y_pred == 1))
+        total = np.sum(y_true == 1) + np.sum(y_pred == 1)
+        if total == 0:
+            return 1.0
+        return float(2 * tp / total)
+
     def _relevance(self, classifier):
         """
-        Calculate relevance (accuracy) of a classifier.
-        Based on recent Hamming Loss performance.
+        Calculate relevance of a classifier.
+        Based on recent example-based F1 score.
         """
         clf_id = classifier.id
         if clf_id not in self.classifier_performance:
             return 0.5  # Default for new classifiers
-        
+
         perf = self.classifier_performance[clf_id]
         if len(perf) == 0:
             return 0.5
-        
-        # Relevance = 1 - average Hamming Loss
-        return 1.0 - np.mean(perf)
+
+        return np.mean(perf)
     
     def _similarity(self, clf1, clf2):
         """
@@ -941,43 +944,27 @@ class MLDynED:
         
         return predictions
     
-    def _update_thresholds(self):
-        """
-        Update per-label thresholds based on recent label prevalence.
-        τ_l = mean(y_l) over recent window (prevalence threshold).
-        """
-        if len(self.label_history) < 50:
-            return  # Need enough samples
-        
-        label_arr = np.array(list(self.label_history))
-        for l in range(self.n_labels):
-            # Prevalence threshold: τ_l = mean(y_l)
-            prevalence = np.mean(label_arr[:, l])
-            # Clamp to reasonable range [0.1, 0.8] - lower minimum for rare labels
-            self.label_thresholds[l] = float(np.clip(prevalence, 0.1, 0.8))
-    
     def _optimize_thresholds_f1(self):
         """
-        Optimize per-label thresholds for F1 score (vectorized & fast).
+        Optimize thresholds for micro-F1 using a global threshold search,
+        then per-label refinement for labels with enough support.
         """
         if len(self.label_history) < 100:
             return
-        
-        # Use smaller sample for speed (200 instead of 1000)
+
         recent_samples = list(self.data_window)[-200:]
         if len(recent_samples) < 50:
             return
-        
+
         X_recent = [s[0] for s in recent_samples]
         Y_recent = np.array([s[1] for s in recent_samples])
         n_samples = len(X_recent)
-        
+
         # Get ensemble probabilities - use only 3 classifiers for speed
         ensemble = self.active_ensemble[:3] if len(self.active_ensemble) >= 3 else self.active_ensemble
         if len(ensemble) == 0:
             ensemble = self.pool[:3]
-        
-        # Batch probability computation
+
         proba_arr = np.zeros((n_samples, self.n_labels))
         for clf in ensemble:
             try:
@@ -986,10 +973,7 @@ class MLDynED:
             except:
                 continue
         proba_arr /= len(ensemble)
-        
-        # Vectorized F1 calculation
-        thresholds_arr = np.array(self.label_thresholds)
-        
+
         def calc_micro_f1_fast(thresholds):
             preds = (proba_arr >= thresholds).astype(int)
             tp = np.sum((preds == 1) & (Y_recent == 1))
@@ -1000,28 +984,38 @@ class MLDynED:
             precision = tp / (tp + fp)
             recall = tp / (tp + fn)
             return 2 * precision * recall / (precision + recall)
-        
-        current_f1 = calc_micro_f1_fast(thresholds_arr)
-        
-        # Include lower thresholds for sparse multi-label datasets
-        threshold_candidates = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
-        new_thresholds = thresholds_arr.copy()
-        
-        for l in range(self.n_labels):
-            best_f1 = current_f1
-            best_thresh = new_thresholds[l]
-            
-            for thresh in threshold_candidates:
-                test_thresholds = new_thresholds.copy()
-                test_thresholds[l] = thresh
-                f1 = calc_micro_f1_fast(test_thresholds)
-                if f1 > best_f1:
-                    best_f1 = f1
-                    best_thresh = thresh
-            
-            new_thresholds[l] = best_thresh
-        
-        if calc_micro_f1_fast(new_thresholds) >= current_f1:
+
+        # Step 1: Find best global threshold (stable, avoids combinatorial explosion)
+        global_candidates = np.arange(0.1, 0.75, 0.05)
+        best_global_f1 = -1.0
+        best_global_thresh = 0.5
+        for t in global_candidates:
+            f1 = calc_micro_f1_fast(np.full(self.n_labels, t))
+            if f1 > best_global_f1:
+                best_global_f1 = f1
+                best_global_thresh = t
+
+        new_thresholds = np.full(self.n_labels, best_global_thresh)
+
+        # Step 2: Per-label refinement only for labels with enough support
+        # Skip if too many labels (greedy per-label is unreliable at scale)
+        if self.n_labels <= 50:
+            refine_candidates = np.array([0.15, 0.25, 0.35, 0.45, 0.55, 0.65])
+            label_support = Y_recent.sum(axis=0)
+            for l in range(self.n_labels):
+                if label_support[l] < 5:
+                    continue  # Not enough positive examples to tune
+                current_f1 = calc_micro_f1_fast(new_thresholds)
+                for thresh in refine_candidates:
+                    test_thresholds = new_thresholds.copy()
+                    test_thresholds[l] = thresh
+                    f1 = calc_micro_f1_fast(test_thresholds)
+                    if f1 > current_f1:
+                        current_f1 = f1
+                        new_thresholds[l] = thresh
+
+        current_thresholds = np.array(self.label_thresholds)
+        if calc_micro_f1_fast(new_thresholds) >= calc_micro_f1_fast(current_thresholds):
             self.label_thresholds = new_thresholds.tolist()
 
     def learn_one(self, x, y, y_pred=None):
@@ -1060,11 +1054,11 @@ class MLDynED:
                     else:
                         clf_pred = np.array(clf.predict(x))
 
-                    clf_hl = np.mean(y_t != clf_pred)
+                    clf_sa = self._example_f1(y_t, clf_pred)
 
                     if clf.id not in self.classifier_performance:
                         self.classifier_performance[clf.id] = deque(maxlen=100)
-                    self.classifier_performance[clf.id].append(clf_hl)
+                    self.classifier_performance[clf.id].append(clf_sa)
 
                     if clf.id not in self.error_history:
                         self.error_history[clf.id] = deque(maxlen=self.history_size)
@@ -1154,8 +1148,8 @@ class MLDynED:
                 # Use simple predict (just binarize proba at 0.5) to avoid caching overhead
                 proba = clf.predict_proba(x)
                 pred = [1 if p >= 0.5 else 0 for p in proba]
-                hl = self._hamming_loss(y, pred)
-                self.classifier_performance[clf.id].append(hl)
+                sa = self._example_f1(y, pred)
+                self.classifier_performance[clf.id].append(sa)
                 
         # Initial selection
         self.active_ensemble = self._ml_mmr_selection()
@@ -1168,5 +1162,5 @@ class MLDynED:
             self.data_window.append((X[i], Y[i]))
             self.label_history.append(Y[i])
         
-        # Skip threshold optimization during fit (will be done during learn_one)
-        # self._optimize_thresholds_f1()
+        # Optimize thresholds on training data so we start with good thresholds
+        self._optimize_thresholds_f1()

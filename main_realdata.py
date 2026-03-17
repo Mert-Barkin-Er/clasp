@@ -49,7 +49,7 @@ def load_single_arff(filepath):
             for idx, val in row.items():
                 dense_row[idx] = val
             rows.append(dense_row)
-        else:
+        else: 
             rows.append(list(row))
     
     df = pd.DataFrame(rows, columns=attr_names)
@@ -299,10 +299,10 @@ def main():
     arff_files.sort()
     
     # Start from specific dataset (for resuming)
-    start_from = 'Corel16k001.arff'
-    if start_from in arff_files:
-        start_idx = arff_files.index(start_from)
-        arff_files = arff_files[start_idx:]
+    # start_from = 'Corel5k.arff'
+    # if start_from in arff_files:
+    #     start_idx = arff_files.index(start_from)
+    #     arff_files = arff_files[start_idx:]
     
     print(f"\nFound {len(arff_files)} datasets:")
     for f in arff_files:
