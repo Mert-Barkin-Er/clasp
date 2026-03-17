@@ -3,3 +3,4 @@
 *.yaml
 *.json
 *.pyc
+datasets/
