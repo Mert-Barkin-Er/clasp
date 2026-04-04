@@ -225,13 +225,13 @@ class LSHUndersampler:
     
     def _hash_label_vector(self, y, table_idx):
         """Hash a label vector to a bucket."""
-        y_arr = np.array(y)
+        y_arr = np.array(y, dtype=np.float64)
         # Pad or truncate to match hash dimension
         if len(y_arr) < self.n_hash_bits:
             y_arr = np.pad(y_arr, (0, self.n_hash_bits - len(y_arr)))
         else:
             y_arr = y_arr[:self.n_hash_bits]
-        projection = np.dot(self.hash_functions[table_idx][:len(y)], y[:len(self.hash_functions[table_idx])])
+        projection = np.dot(self.hash_functions[table_idx], y_arr)
         return int(projection > 0)
     
     def _get_bucket_key(self, y):
@@ -242,19 +242,28 @@ class LSHUndersampler:
     def undersample(self, X, Y, target_ratio=0.5):
         """
         Undersample frequent label sets (majority buckets) to create balanced training set.
-        
+
         Args:
             X: Feature matrix
             Y: Label matrix
             target_ratio: Target ratio for undersampling majority buckets
-        
+
         Returns:
             X_balanced, Y_balanced: Balanced dataset
         """
-        # Bucket instances by label vectors
+        # Vectorized hashing: single matrix multiply instead of per-instance loop
+        Y_arr = np.array(Y, dtype=np.float64)
+        n_labels = Y_arr.shape[1]
+        if n_labels < self.n_hash_bits:
+            Y_padded = np.pad(Y_arr, ((0, 0), (0, self.n_hash_bits - n_labels)))
+        else:
+            Y_padded = Y_arr[:, :self.n_hash_bits]
+        hash_matrix = np.array(self.hash_functions)  # (n_hash_tables, n_hash_bits)
+        bucket_bits = (Y_padded @ hash_matrix.T > 0).astype(np.int8)  # (n_samples, n_hash_tables)
+
         buckets = {}
-        for i, y in enumerate(Y):
-            key = self._get_bucket_key(y)
+        for i, row in enumerate(bucket_bits):
+            key = tuple(row)
             if key not in buckets:
                 buckets[key] = []
             buckets[key].append(i)
@@ -379,7 +388,7 @@ class MLHT(BaseClassifier):
                     probs[k] = float(p[1]) if len(p) == 2 else 0.0
                 except:
                     pass
-        return probs.tolist()
+        return probs
 
 
 class RandomizedClassifierChain(BaseClassifier):
@@ -559,7 +568,7 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                         pass
             if n_valid > 0:
                 out[i] = s / n_valid
-        return out.tolist()
+        return out
 
 
 class MLkNNClassifier(BaseClassifier):
@@ -596,7 +605,7 @@ class MLSAkNNClassifier(BaseClassifier):
         return self.model.predict(x)
 
     def predict_proba(self, x):
-        return self.model.predict_proba(x)
+        return np.asarray(self.model.predict_proba(x), dtype=np.float64)
 
 
 class MLDynED:
@@ -884,8 +893,8 @@ class MLDynED:
     def _train_new_classifier(self, X, Y):
         """Train a new classifier on current window with LSH undersampling."""
         # Apply LSH-based undersampling to handle class imbalance
-        #X_balanced, Y_balanced = self.lsh_undersampler.undersample(X, Y)
-        
+        X_balanced, Y_balanced = self.lsh_undersampler.undersample(X, Y)
+
         # Randomly choose classifier type for diversity (50/50 MLHT/MLSAkNN)
         clf_type = np.random.choice(['MLHT', 'MLSAkNN'], p=[0.5, 0.5])
 
@@ -893,9 +902,9 @@ class MLDynED:
             clf = MLHT(self.n_labels)
         else:
             clf = MLSAkNNClassifier(self.n_labels, max_window_size=self.window_size)
-            
+
         clf.id = f"{clf_type}_{len(self.pool)}"
-        clf.fit(X, Y)
+        clf.fit(X_balanced, Y_balanced)
         
         return clf
     
@@ -916,26 +925,29 @@ class MLDynED:
             ensemble = self.pool[:self.active_size]
         else:
             ensemble = self.active_ensemble
-            
+
+        # Pre-convert x once (classifiers' np.asarray will be a no-op)
+        x_arr = np.asarray(x, dtype=np.float64)
+
         # Collect probability estimates from ensemble (always cache for learn_one)
         proba_dict = {}  # clf.id -> proba array
         proba_list = []
         for clf in ensemble:
             try:
-                proba = clf.predict_proba(x)
+                proba = clf.predict_proba(x_arr)
                 proba_list.append(proba)
-                proba_dict[clf.id] = np.array(proba)
+                proba_dict[clf.id] = proba  # already numpy from predict_proba
             except:
                 continue
-        
+
         # Cache for learn_one
         self._cached_probas = proba_dict
-                
+
         if len(proba_list) == 0:
             return [0] * self.n_labels
-            
+
         # Average probabilities across ensemble (vectorized)
-        proba_arr = np.array(proba_list)
+        proba_arr = np.stack(proba_list)
         avg_proba = np.mean(proba_arr, axis=0)
         
         # Apply per-label thresholds (vectorized)
@@ -969,7 +981,7 @@ class MLDynED:
         for clf in ensemble:
             try:
                 for i, x in enumerate(X_recent):
-                    proba_arr[i] += np.array(clf.predict_proba(x))
+                    proba_arr[i] += clf.predict_proba(x)
             except:
                 continue
         proba_arr /= len(ensemble)
@@ -1147,7 +1159,7 @@ class MLDynED:
             for x, y in perf_samples:
                 # Use simple predict (just binarize proba at 0.5) to avoid caching overhead
                 proba = clf.predict_proba(x)
-                pred = [1 if p >= 0.5 else 0 for p in proba]
+                pred = (np.asarray(proba) >= 0.5).astype(int)
                 sa = self._example_f1(y, pred)
                 self.classifier_performance[clf.id].append(sa)
                 

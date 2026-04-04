@@ -299,7 +299,7 @@ def main():
     arff_files.sort()
     
     # Start from specific dataset (for resuming)
-    # start_from = 'Corel5k.arff'
+    # start_from = 'Stackex_chess.arff'
     # if start_from in arff_files:
     #     start_idx = arff_files.index(start_from)
     #     arff_files = arff_files[start_idx:]
