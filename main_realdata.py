@@ -299,10 +299,10 @@ def main():
     arff_files.sort()
     
     # Start from specific dataset (for resuming)
-    # start_from = 'Stackex_chess.arff'
-    # if start_from in arff_files:
-    #     start_idx = arff_files.index(start_from)
-    #     arff_files = arff_files[start_idx:]
+    start_from = 'Bibtex.arff'
+    if start_from in arff_files:
+        start_idx = arff_files.index(start_from)
+        arff_files = arff_files[start_idx:]
     
     print(f"\nFound {len(arff_files)} datasets:")
     for f in arff_files:

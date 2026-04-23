@@ -292,19 +292,27 @@ class BaseClassifier:
     def __init__(self):
         self.classifier_type = "base"
         self.id: str = ""
-        
+
     def fit(self, X, Y):
         raise NotImplementedError
-        
+
     def predict(self, x):
         raise NotImplementedError
-    
+
     def predict_proba(self, x):
         """Return probability estimates for each label."""
         raise NotImplementedError
-    
+
     def partial_fit(self, x, y):
         raise NotImplementedError
+
+    def predict_batch(self, X):
+        """Predict labels for a batch. Default: per-sample loop (override for speed)."""
+        return np.array([self.predict(x) for x in X])
+
+    def predict_proba_batch(self, X):
+        """Predict probabilities for a batch. Default: per-sample loop (override for speed)."""
+        return np.array([self.predict_proba(x) for x in X])
 
 
 def _make_online_binary_clf(random_state: int = 0) -> SGDClassifier:
@@ -386,6 +394,26 @@ class MLHT(BaseClassifier):
                 try:
                     p = self.classifiers[k].predict_proba(x_arr)[0]
                     probs[k] = float(p[1]) if len(p) == 2 else 0.0
+                except:
+                    pass
+        return probs
+
+    def predict_batch(self, X):
+        X_arr = np.asarray(X, dtype=np.float64)
+        out = np.zeros((len(X_arr), self.n_labels), dtype=np.int32)
+        for k in self.active_labels:
+            if self.fitted[k]:
+                out[:, k] = self.classifiers[k].predict(X_arr)
+        return out
+
+    def predict_proba_batch(self, X):
+        X_arr = np.asarray(X, dtype=np.float64)
+        probs = np.zeros((len(X_arr), self.n_labels), dtype=np.float64)
+        for k in self.active_labels:
+            if self.fitted[k]:
+                try:
+                    p = self.classifiers[k].predict_proba(X_arr)
+                    probs[:, k] = p[:, 1] if p.shape[1] == 2 else 0.0
                 except:
                     pass
         return probs
@@ -570,6 +598,40 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                 out[i] = s / n_valid
         return out
 
+    def predict_batch(self, X):
+        X_arr = np.asarray(X, dtype=np.float64)
+        n = len(X_arr)
+        out = np.zeros((n, self.n_labels), dtype=np.int32)
+        for i in self.active_labels:
+            votes = np.zeros(n, dtype=np.int32)
+            n_valid = 0
+            for j in range(self.n_estimators):
+                if self.fitted[i, j]:
+                    votes += self.classifiers[i][j].predict(X_arr).astype(np.int32)
+                    n_valid += 1
+            if n_valid > 0:
+                out[:, i] = (votes > n_valid / 2).astype(np.int32)
+        return out
+
+    def predict_proba_batch(self, X):
+        X_arr = np.asarray(X, dtype=np.float64)
+        n = len(X_arr)
+        out = np.zeros((n, self.n_labels), dtype=np.float64)
+        for i in self.active_labels:
+            s = np.zeros(n, dtype=np.float64)
+            n_valid = 0
+            for j in range(self.n_estimators):
+                if self.fitted[i, j]:
+                    try:
+                        p = self.classifiers[i][j].predict_proba(X_arr)
+                        s += p[:, 1] if p.shape[1] == 2 else 0.0
+                        n_valid += 1
+                    except:
+                        pass
+            if n_valid > 0:
+                out[:, i] = s / n_valid
+        return out
+
 
 class MLkNNClassifier(BaseClassifier):
     """
@@ -620,7 +682,7 @@ class MLDynED:
     
     def __init__(self, n_labels, pool_size=50, active_size=10,
                  lambda_init=1.0, lambda_delta=0.1, window_size=500,
-                 theta=500):
+                 theta=500, fbeta=0.5):
         """
         Initialize ML-DynED.
 
@@ -632,6 +694,8 @@ class MLDynED:
             lambda_delta: Step size for λ adjustment
             window_size: Window size for drift detection
             theta: Number of samples between λ updates and re-selection (Algorithm 1, line 10)
+            fbeta: β for F-beta threshold objective. β=1 → F1 (recall-precision balance),
+                β=0.5 → precision weighted 2x (recommended), β<0.5 → more precision bias.
         """
         self.n_labels = n_labels
         self.pool_size = pool_size
@@ -640,6 +704,7 @@ class MLDynED:
         self.lambda_delta = lambda_delta
         self.window_size = window_size
         self.theta = theta
+        self.fbeta = fbeta
 
         # Initialize heterogeneous pool
         self.pool = self._initialize_heterogeneous_pool()
@@ -677,7 +742,7 @@ class MLDynED:
         # Per-label adaptive thresholds — start at 0.5 (natural decision boundary)
         self.label_thresholds = [0.5] * n_labels
         self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
-        self.threshold_update_freq = max(100, window_size)  # Update thresholds every window_size samples
+        self.threshold_update_freq = max(500, window_size * 2)  # Update thresholds less frequently
         self._sample_counter = 0
         
     def _initialize_heterogeneous_pool(self):
@@ -781,18 +846,16 @@ class MLDynED:
             window = [window[i] for i in indices]
 
         # Pre-extract arrays to avoid repeated conversion
-        X_win = [item[0] for item in window]
-        Y_win = [np.array(item[1]) for item in window]
+        X_win = np.asarray([item[0] for item in window], dtype=np.float64)
+        Y_win = np.array([item[1] for item in window])
 
         error_vectors = {}
         for clf in self.pool:
-            errors = np.empty(len(window))
-            for i, (x, y) in enumerate(zip(X_win, Y_win)):
-                try:
-                    pred = np.array(clf.predict(x))
-                    errors[i] = np.mean(y != pred)
-                except Exception:
-                    errors[i] = 1.0
+            try:
+                preds = clf.predict_batch(X_win)
+                errors = np.mean(preds != Y_win, axis=1)
+            except Exception:
+                errors = np.ones(len(window))
             error_vectors[clf.id] = errors
         return error_vectors
 
@@ -891,10 +954,7 @@ class MLDynED:
         return selected
     
     def _train_new_classifier(self, X, Y):
-        """Train a new classifier on current window with LSH undersampling."""
-        # Apply LSH-based undersampling to handle class imbalance
-        X_balanced, Y_balanced = self.lsh_undersampler.undersample(X, Y)
-
+        """Train a new classifier on the current drift-recovery window."""
         # Randomly choose classifier type for diversity (50/50 MLHT/MLSAkNN)
         clf_type = np.random.choice(['MLHT', 'MLSAkNN'], p=[0.5, 0.5])
 
@@ -904,7 +964,7 @@ class MLDynED:
             clf = MLSAkNNClassifier(self.n_labels, max_window_size=self.window_size)
 
         clf.id = f"{clf_type}_{len(self.pool)}"
-        clf.fit(X_balanced, Y_balanced)
+        clf.fit(X, Y)
         
         return clf
     
@@ -956,10 +1016,14 @@ class MLDynED:
         
         return predictions
     
-    def _optimize_thresholds_f1(self):
+    def _optimize_thresholds(self):
         """
-        Optimize thresholds for micro-F1 using a global threshold search,
-        then per-label refinement for labels with enough support.
+        Optimize thresholds using F-beta as the objective:
+            F_β = (1 + β²) · precision · recall / (β² · precision + recall)
+
+        β < 1 weights precision higher than recall; default β=0.5 → precision 2× recall.
+        Global threshold search, then per-label refinement for labels with
+        enough support.
         """
         if len(self.label_history) < 100:
             return
@@ -977,16 +1041,19 @@ class MLDynED:
         if len(ensemble) == 0:
             ensemble = self.pool[:3]
 
+        X_arr = np.asarray(X_recent, dtype=np.float64)
         proba_arr = np.zeros((n_samples, self.n_labels))
         for clf in ensemble:
             try:
-                for i, x in enumerate(X_recent):
-                    proba_arr[i] += clf.predict_proba(x)
+                proba_arr += clf.predict_proba_batch(X_arr)
             except:
                 continue
         proba_arr /= len(ensemble)
 
-        def calc_micro_f1_fast(thresholds):
+        beta = self.fbeta
+        beta_sq = beta * beta
+
+        def calc_objective(thresholds):
             preds = (proba_arr >= thresholds).astype(int)
             tp = np.sum((preds == 1) & (Y_recent == 1))
             fp = np.sum((preds == 1) & (Y_recent == 0))
@@ -995,39 +1062,41 @@ class MLDynED:
                 return 0.0
             precision = tp / (tp + fp)
             recall = tp / (tp + fn)
-            return 2 * precision * recall / (precision + recall)
+            denom = beta_sq * precision + recall
+            if denom == 0:
+                return 0.0
+            return (1.0 + beta_sq) * precision * recall / denom
 
-        # Step 1: Find best global threshold (stable, avoids combinatorial explosion)
-        global_candidates = np.arange(0.1, 0.75, 0.05)
-        best_global_f1 = -1.0
+        # Step 1: Find best global threshold (floor raised for precision bias)
+        global_candidates = np.arange(0.3, 0.85, 0.05)
+        best_score = -1.0
         best_global_thresh = 0.5
         for t in global_candidates:
-            f1 = calc_micro_f1_fast(np.full(self.n_labels, t))
-            if f1 > best_global_f1:
-                best_global_f1 = f1
+            score = calc_objective(np.full(self.n_labels, t))
+            if score > best_score:
+                best_score = score
                 best_global_thresh = t
 
         new_thresholds = np.full(self.n_labels, best_global_thresh)
 
         # Step 2: Per-label refinement only for labels with enough support
-        # Skip if too many labels (greedy per-label is unreliable at scale)
         if self.n_labels <= 50:
-            refine_candidates = np.array([0.15, 0.25, 0.35, 0.45, 0.55, 0.65])
+            refine_candidates = np.array([0.30, 0.40, 0.50, 0.60, 0.70, 0.80])
             label_support = Y_recent.sum(axis=0)
             for l in range(self.n_labels):
                 if label_support[l] < 5:
-                    continue  # Not enough positive examples to tune
-                current_f1 = calc_micro_f1_fast(new_thresholds)
+                    continue
+                current_score = calc_objective(new_thresholds)
                 for thresh in refine_candidates:
                     test_thresholds = new_thresholds.copy()
                     test_thresholds[l] = thresh
-                    f1 = calc_micro_f1_fast(test_thresholds)
-                    if f1 > current_f1:
-                        current_f1 = f1
+                    score = calc_objective(test_thresholds)
+                    if score > current_score:
+                        current_score = score
                         new_thresholds[l] = thresh
 
         current_thresholds = np.array(self.label_thresholds)
-        if calc_micro_f1_fast(new_thresholds) >= calc_micro_f1_fast(current_thresholds):
+        if calc_objective(new_thresholds) >= calc_objective(current_thresholds):
             self.label_thresholds = new_thresholds.tolist()
 
     def learn_one(self, x, y, y_pred=None):
@@ -1052,7 +1121,7 @@ class MLDynED:
 
         # Periodically update thresholds (F1-optimized)
         if self._sample_counter % self.threshold_update_freq == 0:
-            self._optimize_thresholds_f1()
+            self._optimize_thresholds()
 
         # 2. Update performance/prediction history using SAMPLED tracking
         # Only track every 10th sample to reduce overhead by 90%
@@ -1175,4 +1244,4 @@ class MLDynED:
             self.label_history.append(Y[i])
         
         # Optimize thresholds on training data so we start with good thresholds
-        self._optimize_thresholds_f1()
+        self._optimize_thresholds()
