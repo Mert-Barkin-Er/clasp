@@ -1,19 +1,12 @@
-"""
-Generate comparison table for a chosen metric, combining MLDynED results
-with SOTA benchmark results from sota_csvs/.
-Highlights best model per dataset and computes average rankings.
-"""
 import pandas as pd
 import numpy as np
 import os
 from datetime import datetime
 
-# Configuration
-MLDYNED_RESULTS = 'results_realdata_20260421_151147.csv'
+MLDYNED_RESULTS = 'results_realdata_20260510_002726.csv'
 SOTA_DIR = 'sota_csvs'
 OUTPUT_DIR = f'comparison_results_{datetime.now().strftime("%Y-%m-%d")}'
 
-# Mapping: metric key -> (sota_file, mldyned_column, higher_is_better)
 METRICS = {
     'micro_f1':           ('micro_averaged_f1.csv',        'micro_f1',          True),
     'macro_f1':           ('macro_averaged_f1.csv',        'macro_f1',          True),
@@ -31,7 +24,6 @@ METRICS = {
 
 
 def load_sota(sota_file):
-    """Load a SOTA CSV (datasets as rows, algorithms as columns)."""
     df = pd.read_csv(os.path.join(SOTA_DIR, sota_file))
     first_col = df.columns[0]
     df = df.rename(columns={first_col: 'Dataset'})
@@ -46,27 +38,22 @@ def run_comparison(metric_key):
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    # Load SOTA results
     sota_df = load_sota(sota_file)
 
-    # Load MLDynED results
     mldyned_df = pd.read_csv(MLDYNED_RESULTS)
     mldyned_df = mldyned_df.set_index('dataset')
 
-    # Build combined comparison table using datasets present in both
     common_datasets = sota_df.index.intersection(mldyned_df.index)
 
     rows = []
     for ds in common_datasets:
         row = {'Dataset': ds}
 
-        # SOTA algorithm values
         for algo in sota_df.columns:
             val = sota_df.loc[ds, algo]
             if pd.notna(val):
                 row[algo] = val
 
-        # MLDynED value
         if mldyned_col in mldyned_df.columns:
             val = mldyned_df.loc[ds, mldyned_col]
             if pd.notna(val):
@@ -81,7 +68,6 @@ def run_comparison(metric_key):
     comparison_df = pd.DataFrame(rows).set_index('Dataset')
     comparison_df = comparison_df.dropna(axis=1, how='all')
 
-    # Rankings
     if higher_is_better:
         rankings = comparison_df.rank(axis=1, ascending=False, na_option='bottom')
     else:
@@ -89,28 +75,13 @@ def run_comparison(metric_key):
 
     avg_rankings = rankings.mean().sort_values()
 
-    # Highlighted version (best per dataset marked with *)
-    # highlighted_df = comparison_df.copy().astype(object)
-    # for idx in comparison_df.index:
-    #     row = comparison_df.loc[idx].dropna()
-    #     if len(row) > 0:
-    #         best = row.idxmax() if higher_is_better else row.idxmin()
-    #         for col in highlighted_df.columns:
-    #             val = comparison_df.loc[idx, col]
-    #             if pd.notna(val):
-    #                 highlighted_df.loc[idx, col] = f'{val:.4f}*' if col == best else f'{val:.4f}'
 
-    # Append average rank row
     avg_rank_row = rankings.mean()
     comparison_df.loc['Avg_Rank'] = avg_rank_row
-    # highlighted_df.loc['Avg_Rank'] = avg_rank_row.apply(lambda x: f'{x:.2f}')
 
-    # Save
     comparison_df.to_csv(os.path.join(OUTPUT_DIR, f'comparison_{metric_key}.csv'))
-    # highlighted_df.to_csv(os.path.join(OUTPUT_DIR, f'comparison_{metric_key}_highlighted.csv'))
     avg_rankings.to_csv(os.path.join(OUTPUT_DIR, f'rankings_{metric_key}.csv'), header=['Avg_Rank'])
 
-    # Print summary
     direction = 'higher is better' if higher_is_better else 'lower is better'
     print(f"\n{'=' * 60}")
     print(f"  {metric_key.upper()} ({direction})")

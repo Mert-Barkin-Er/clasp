@@ -1,19 +1,9 @@
-"""
-Compare two comparison result folders and analyse ranking differences.
-
-Usage:
-    python compare_rankings.py <folder_old> <folder_new>
-
-Example:
-    python compare_rankings.py old_comparison_results _comparison_results_2026-04-06
-"""
 import pandas as pd
 import numpy as np
 import os
 
 
 def load_rankings(folder):
-    """Load all rankings_*.csv files from a folder into a dict of Series."""
     rankings = {}
     for fname in sorted(os.listdir(folder)):
         if fname.startswith('rankings_') and fname.endswith('.csv'):
@@ -24,7 +14,6 @@ def load_rankings(folder):
 
 
 def load_comparisons(folder):
-    """Load all comparison_*.csv files from a folder into a dict of DataFrames."""
     comparisons = {}
     for fname in sorted(os.listdir(folder)):
         if fname.startswith('comparison_') and fname.endswith('.csv'):
@@ -37,8 +26,6 @@ def load_comparisons(folder):
 def compare_rankings(folder_old, folder_new):
     rankings_old = load_rankings(folder_old)
     rankings_new = load_rankings(folder_new)
-    # comparisons_old = load_comparisons(folder_old)
-    # comparisons_new = load_comparisons(folder_new)
 
     common_metrics = sorted(set(rankings_old) & set(rankings_new))
     if not common_metrics:
@@ -48,7 +35,6 @@ def compare_rankings(folder_old, folder_new):
     print(f"\nComparing: {folder_old}  vs  {folder_new}")
     print(f"Common metrics: {len(common_metrics)}\n")
 
-    # Per-metric ranking comparison
     summary_rows = []
 
     for metric in common_metrics:
@@ -69,21 +55,18 @@ def compare_rankings(folder_old, folder_new):
             arrow = '+++' if diff > 1 else ('++' if diff > 0.5 else ('+' if diff > 0 else ('---' if diff < -1 else ('--' if diff < -0.5 else ('-' if diff < 0 else ' ')))))
             print(f"  {model:<20s}  {old_r:>10.2f}  {new_r:>10.2f}  {diff:>+10.2f}  {arrow}")
 
-        # Models only in new
         new_only = set(new.index) - set(old.index)
         if new_only:
             print(f"\n  New models (only in {folder_new}):")
             for m in sorted(new_only, key=lambda x: new[x]):
                 print(f"    {m:<20s}  rank: {new[m]:.2f}")
 
-        # Models only in old
         old_only = set(old.index) - set(new.index)
         if old_only:
             print(f"\n  Removed models (only in {folder_old}):")
             for m in sorted(old_only, key=lambda x: old[x]):
                 print(f"    {m:<20s}  rank: {old[m]:.2f}")
 
-        # MLDynED-specific summary
         if 'MLDynED' in common_models:
             old_r = old['MLDynED']
             new_r = new['MLDynED']
@@ -96,43 +79,7 @@ def compare_rankings(folder_old, folder_new):
 
         print()
 
-    # # Per-dataset score differences for MLDynED
-    # print(f"\n{'#' * 70}")
-    # print(f"  MLDynED SCORE CHANGES PER DATASET")
-    # print(f"{'#' * 70}")
-    #
-    # for metric in common_metrics:
-    #     old_comp = comparisons_old.get(metric)
-    #     new_comp = comparisons_new.get(metric)
-    #     if old_comp is None or new_comp is None:
-    #         continue
-    #     if 'MLDynED' not in old_comp.columns or 'MLDynED' not in new_comp.columns:
-    #         continue
-    #
-    #     old_scores = old_comp['MLDynED'].drop('Avg_Rank', errors='ignore')
-    #     new_scores = new_comp['MLDynED'].drop('Avg_Rank', errors='ignore')
-    #     common_ds = sorted(old_scores.index.intersection(new_scores.index))
-    #
-    #     if not common_ds:
-    #         continue
-    #
-    #     print(f"\n  {metric.upper()}")
-    #     print(f"  {'Dataset':<25s}  {'Old':>10s}  {'New':>10s}  {'Diff':>10s}")
-    #     print(f"  {'-' * 60}")
-    #
-    #     diffs = []
-    #     for ds in common_ds:
-    #         ov = old_scores[ds]
-    #         nv = new_scores[ds]
-    #         if pd.notna(ov) and pd.notna(nv):
-    #             d = nv - ov
-    #             diffs.append(d)
-    #             print(f"  {ds:<25s}  {ov:>10.4f}  {nv:>10.4f}  {d:>+10.4f}")
-    #
-    #     if diffs:
-    #         print(f"  {'AVERAGE':<25s}  {'':>10s}  {'':>10s}  {np.mean(diffs):>+10.4f}")
 
-    # Overall MLDynED summary
     if summary_rows:
         print(f"\n{'#' * 70}")
         print(f"  MLDynED RANKING SUMMARY ACROSS ALL METRICS")
@@ -155,7 +102,7 @@ def compare_rankings(folder_old, folder_new):
 
 
 FOLDER_OLD = 'old_comparison_results'
-FOLDER_NEW = 'comparison_results_2026-04-24'
+FOLDER_NEW = 'comparison_results_2026-05-11'
 
 
 def main():
