@@ -462,7 +462,7 @@ class MLDynED:
         
         self.data_window = deque(maxlen=window_size)
         
-        self.classifier_performance = {}  # Maps classifier id to recent subset accuracy
+        self.classifier_performance = {}  # Maps classifier id to recent example F1
         self.classifier_precision_performance = {}
         self.precision_knn = self._get_precision_knn()
         
@@ -575,9 +575,7 @@ class MLDynED:
         return (self.label_positive_counts + 1.0) / (self.label_observation_count + 2.0)
 
     def _relevance(self, classifier):
-        f1 = np.mean(self.classifier_performance.get(classifier.id, [0.5]))
-        precision = np.mean(self.classifier_precision_performance.get(classifier.id, [0.5]))
-        return 0.7 * precision + 0.3 * f1
+        return np.mean(self.classifier_performance.get(classifier.id, [0.5]))
 
     def _precision_relevance(self, classifier):
         clf_id = classifier.id
@@ -713,7 +711,7 @@ class MLDynED:
         if not knn_candidates:
             return selected
 
-        best_knn = max(knn_candidates, key=self._precision_relevance)
+        best_knn = max(knn_candidates, key=self._relevance)
         if best_knn in selected:
             return selected
 
@@ -723,7 +721,7 @@ class MLDynED:
 
         replace_idx = min(
             range(len(selected)),
-            key=lambda i: (self._precision_relevance(selected[i]), self._relevance(selected[i]))
+            key=lambda i: self._relevance(selected[i])
         )
         selected[replace_idx] = best_knn
         return selected
