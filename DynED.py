@@ -31,6 +31,53 @@ def _example_counts(y_true, y_pred):
     return tp, fp, fn
 
 
+def _normalize_indices(indices):
+    if indices is None:
+        return None
+    arr = np.asarray(indices, dtype=np.int64)
+    if arr.ndim != 1:
+        raise ValueError("Component indices must be a 1D sequence.")
+    return arr
+
+
+def _project_by_indices(values, indices):
+    if indices is None:
+        return values
+
+    arr = np.asarray(values)
+    if arr.ndim == 1:
+        return arr[indices]
+    if arr.ndim == 2:
+        return arr[:, indices]
+    raise ValueError("Expected a 1D sample or 2D batch.")
+
+
+def _expand_by_indices(values, indices, n_labels, fill_value=0, dtype=None):
+    if indices is None:
+        return values
+
+    arr = np.asarray(values, dtype=dtype)
+    out_dtype = arr.dtype if dtype is None else dtype
+    if arr.ndim == 1:
+        out = np.full(int(n_labels), fill_value, dtype=out_dtype)
+        out[indices] = arr
+        return out
+    if arr.ndim == 2:
+        out = np.full((arr.shape[0], int(n_labels)), fill_value, dtype=out_dtype)
+        out[:, indices] = arr
+        return out
+    raise ValueError("Expected a 1D prediction or 2D prediction batch.")
+
+
+def _coverage_mask(indices, n_labels):
+    mask = np.zeros(int(n_labels), dtype=bool)
+    if indices is None:
+        mask[:] = True
+    else:
+        mask[indices] = True
+    return mask
+
+
 class LSHUndersampler:
     def __init__(self, n_hash_tables=5, n_hash_bits=8):
         self.n_hash_tables = n_hash_tables
@@ -86,9 +133,50 @@ class LSHUndersampler:
 
 
 class BaseClassifier:
-    def __init__(self):
+    def __init__(self, n_labels=None, feature_indices=None, label_indices=None,
+                 global_n_labels=None):
         self.classifier_type = "base"
         self.id: str = ""
+        self.feature_indices = _normalize_indices(feature_indices)
+        self.label_indices = _normalize_indices(label_indices)
+        if global_n_labels is None:
+            global_n_labels = n_labels
+        self.global_n_labels = None if global_n_labels is None else int(global_n_labels)
+        self.n_labels = 0 if n_labels is None else int(n_labels)
+
+    def _local_label_count(self, n_labels):
+        if self.label_indices is not None:
+            return int(len(self.label_indices))
+        if n_labels is None:
+            return 0
+        return int(n_labels)
+
+    def _global_label_count(self):
+        if self.global_n_labels is not None:
+            return self.global_n_labels
+        if self.label_indices is None:
+            return int(getattr(self, "n_labels", 0))
+        if len(self.label_indices) == 0:
+            return 0
+        return int(np.max(self.label_indices) + 1)
+
+    def project_features(self, x_or_X):
+        return _project_by_indices(x_or_X, self.feature_indices)
+
+    def project_labels(self, y_or_Y):
+        return _project_by_indices(y_or_Y, self.label_indices)
+
+    def expand_labels(self, pred_or_proba, fill_value=0, dtype=None):
+        return _expand_by_indices(
+            pred_or_proba,
+            self.label_indices,
+            self._global_label_count(),
+            fill_value=fill_value,
+            dtype=dtype
+        )
+
+    def label_coverage_mask(self):
+        return _coverage_mask(self.label_indices, self._global_label_count())
 
     def fit(self, X, Y):
         raise NotImplementedError
@@ -124,18 +212,18 @@ def _make_online_binary_clf(random_state: int = 0) -> SGDClassifier:
 
 
 class MLHT(BaseClassifier):
-    def __init__(self, n_labels):
-        super().__init__()
+    def __init__(self, n_labels, feature_indices=None, label_indices=None,
+                 global_n_labels=None):
+        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
         self.classifier_type = "MLHT"
-        self.n_labels = n_labels
-        self.classifiers = [_make_online_binary_clf(i) for i in range(n_labels)]
-        self.fitted = np.zeros(n_labels, dtype=bool)
+        self.classifiers = [_make_online_binary_clf(i) for i in range(self.n_labels)]
+        self.fitted = np.zeros(self.n_labels, dtype=bool)
         self.active_labels = set()  # Labels seen with y=1 at least once
         self._x_buf = None  # Reusable buffer for input
 
     def fit(self, X, Y):
-        X_arr = np.asarray(X, dtype=np.float64)
-        Y_arr = np.asarray(Y, dtype=np.int32)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
+        Y_arr = np.asarray(self.project_labels(Y), dtype=np.int32)
         label_sums = Y_arr.sum(axis=0)
         n_samples = Y_arr.shape[0]
         trainable = np.where((label_sums > 0) & (label_sums < n_samples))[0]
@@ -147,8 +235,8 @@ class MLHT(BaseClassifier):
             self.fitted[k] = True
 
     def partial_fit(self, x, y):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
-        y_arr = np.asarray(y, dtype=np.int32)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
+        y_arr = np.asarray(self.project_labels(y), dtype=np.int32)
         
         new_positives = np.where(y_arr == 1)[0]
         for k in new_positives:
@@ -160,54 +248,56 @@ class MLHT(BaseClassifier):
             self.fitted[k] = True
 
     def predict(self, x):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
         out = np.zeros(self.n_labels, dtype=np.int32)
         for k in self.active_labels:
             if self.fitted[k]:
                 out[k] = int(self.classifiers[k].predict(x_arr)[0])
-        return out.tolist()
+        return self.expand_labels(out, dtype=np.int32).tolist()
 
     def predict_proba(self, x):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
         probs = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
         for k in self.active_labels:
             if self.fitted[k]:
                 try:
                     p = self.classifiers[k].predict_proba(x_arr)[0]
                     probs[k] = float(p[1]) if len(p) == 2 else 0.0
-                except:
-                    pass
-        return probs
+                except Exception as exc:
+                    warnings.warn(f"MLHT label {k} predict_proba failed: {exc}",
+                                  RuntimeWarning)
+        return self.expand_labels(probs, dtype=np.float64)
 
     def predict_batch(self, X):
-        X_arr = np.asarray(X, dtype=np.float64)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
         out = np.zeros((len(X_arr), self.n_labels), dtype=np.int32)
         for k in self.active_labels:
             if self.fitted[k]:
                 out[:, k] = self.classifiers[k].predict(X_arr)
-        return out
+        return self.expand_labels(out, dtype=np.int32)
 
     def predict_proba_batch(self, X):
-        X_arr = np.asarray(X, dtype=np.float64)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
         probs = np.zeros((len(X_arr), self.n_labels), dtype=np.float64)
         for k in self.active_labels:
             if self.fitted[k]:
                 try:
                     p = self.classifiers[k].predict_proba(X_arr)
                     probs[:, k] = p[:, 1] if p.shape[1] == 2 else 0.0
-                except:
-                    pass
-        return probs
+                except Exception as exc:
+                    warnings.warn(f"MLHT label {k} batch predict_proba failed: {exc}",
+                                  RuntimeWarning)
+        return self.expand_labels(probs, dtype=np.float64)
 
 
 class RandomizedClassifierChain(BaseClassifier):
-    def __init__(self, n_labels):
-        super().__init__()
+    def __init__(self, n_labels, feature_indices=None, label_indices=None,
+                 global_n_labels=None):
+        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
         self.classifier_type = "RCC"
-        self.n_labels = n_labels
-        self.chain_order = np.random.permutation(n_labels)
-        self.classifiers = [_make_online_binary_clf(10_000 + i) for i in range(n_labels)]
-        self.fitted = [False] * n_labels
+        self.chain_order = np.random.permutation(self.n_labels)
+        self.classifiers = [_make_online_binary_clf(10_000 + i) for i in range(self.n_labels)]
+        self.fitted = [False] * self.n_labels
         self.n_features: int = 0
         self._buf: np.ndarray = np.empty(0, dtype=float)
 
@@ -217,8 +307,8 @@ class RandomizedClassifierChain(BaseClassifier):
             self._buf = np.empty(self.n_features + self.n_labels - 1, dtype=float)
 
     def fit(self, X, Y):
-        X_arr = np.asarray(X, dtype=float)
-        Y_arr = np.asarray(Y, dtype=int)
+        X_arr = np.asarray(self.project_features(X), dtype=float)
+        Y_arr = np.asarray(self.project_labels(Y), dtype=int)
         n, d = X_arr.shape
         self.n_features = d
         self._buf = np.empty(d + self.n_labels - 1, dtype=float)
@@ -233,8 +323,8 @@ class RandomizedClassifierChain(BaseClassifier):
                 X_aug = np.concatenate([X_aug, col], axis=1)
 
     def partial_fit(self, x, y):
-        x_1d = np.asarray(x, dtype=float).ravel()
-        y_arr = np.asarray(y, dtype=int).ravel()
+        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
+        y_arr = np.asarray(self.project_labels(y), dtype=int).ravel()
         self._ensure_buf(x_1d)
         self._buf[:self.n_features] = x_1d
         prev = 0
@@ -248,7 +338,7 @@ class RandomizedClassifierChain(BaseClassifier):
             prev += 1
 
     def predict(self, x):
-        x_1d = np.asarray(x, dtype=float).ravel()
+        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
         self._ensure_buf(x_1d)
         self._buf[:self.n_features] = x_1d
         preds = [0] * self.n_labels
@@ -263,10 +353,11 @@ class RandomizedClassifierChain(BaseClassifier):
             preds[label_idx] = p
             prev_hard_chain[prev] = p
             prev += 1
-        return preds
+        expanded = self.expand_labels(preds, dtype=np.int32)
+        return expanded.tolist() if self.label_indices is not None else expanded
 
     def predict_proba(self, x):
-        x_1d = np.asarray(x, dtype=float).ravel()
+        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
         self._ensure_buf(x_1d)
         self._buf[:self.n_features] = x_1d
         probs = [0.0] * self.n_labels
@@ -285,25 +376,26 @@ class RandomizedClassifierChain(BaseClassifier):
             probs[label_idx] = p1
             prev_hard_chain[prev] = 1 if p1 >= 0.5 else 0
             prev += 1
-        return probs
+        expanded = self.expand_labels(probs, dtype=np.float64)
+        return expanded.tolist() if self.label_indices is not None else expanded
 
 
 class BinaryRelevanceEnsemble(BaseClassifier):
-    def __init__(self, n_labels, n_estimators=3):
-        super().__init__()
+    def __init__(self, n_labels, n_estimators=3, feature_indices=None,
+                 label_indices=None, global_n_labels=None):
+        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
         self.classifier_type = "BR"
-        self.n_labels = n_labels
         self.n_estimators = n_estimators
         self.classifiers = [
             [_make_online_binary_clf(i * 10_000 + j) for j in range(n_estimators)]
-            for i in range(n_labels)
+            for i in range(self.n_labels)
         ]
-        self.fitted = np.zeros((n_labels, n_estimators), dtype=bool)
+        self.fitted = np.zeros((self.n_labels, n_estimators), dtype=bool)
         self.active_labels = set()
 
     def fit(self, X, Y):
-        X_arr = np.asarray(X, dtype=np.float64)
-        Y_arr = np.asarray(Y, dtype=np.int32)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
+        Y_arr = np.asarray(self.project_labels(Y), dtype=np.int32)
         n = len(X_arr)
         label_sums = Y_arr.sum(axis=0)
         trainable = np.where((label_sums > 0) & (label_sums < n))[0]
@@ -319,8 +411,8 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                     self.fitted[i, j] = True
 
     def partial_fit(self, x, y):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
-        y_arr = np.asarray(y, dtype=np.int32)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
+        y_arr = np.asarray(self.project_labels(y), dtype=np.int32)
         
         new_positives = np.where(y_arr == 1)[0]
         for k in new_positives:
@@ -336,7 +428,7 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                     self.fitted[i, j] = True
 
     def predict(self, x):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
         out = np.zeros(self.n_labels, dtype=np.int32)
         for i in self.active_labels:
             votes = 0
@@ -347,10 +439,10 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                     n_valid += 1
             if n_valid > 0 and votes > n_valid / 2:
                 out[i] = 1
-        return out.tolist()
+        return self.expand_labels(out, dtype=np.int32).tolist()
 
     def predict_proba(self, x):
-        x_arr = np.asarray(x, dtype=np.float64).reshape(1, -1)
+        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
         out = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
         for i in self.active_labels:
             s = 0.0
@@ -361,14 +453,17 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                         p = self.classifiers[i][j].predict_proba(x_arr)[0]
                         s += float(p[1]) if len(p) == 2 else 0.0
                         n_valid += 1
-                    except:
-                        pass
+                    except Exception as exc:
+                        warnings.warn(
+                            f"BR label {i} estimator {j} predict_proba failed: {exc}",
+                            RuntimeWarning
+                        )
             if n_valid > 0:
                 out[i] = s / n_valid
-        return out
+        return self.expand_labels(out, dtype=np.float64)
 
     def predict_batch(self, X):
-        X_arr = np.asarray(X, dtype=np.float64)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
         n = len(X_arr)
         out = np.zeros((n, self.n_labels), dtype=np.int32)
         for i in self.active_labels:
@@ -380,10 +475,10 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                     n_valid += 1
             if n_valid > 0:
                 out[:, i] = (votes > n_valid / 2).astype(np.int32)
-        return out
+        return self.expand_labels(out, dtype=np.int32)
 
     def predict_proba_batch(self, X):
-        X_arr = np.asarray(X, dtype=np.float64)
+        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
         n = len(X_arr)
         out = np.zeros((n, self.n_labels), dtype=np.float64)
         for i in self.active_labels:
@@ -395,20 +490,25 @@ class BinaryRelevanceEnsemble(BaseClassifier):
                         p = self.classifiers[i][j].predict_proba(X_arr)
                         s += p[:, 1] if p.shape[1] == 2 else 0.0
                         n_valid += 1
-                    except:
-                        pass
+                    except Exception as exc:
+                        warnings.warn(
+                            f"BR label {i} estimator {j} batch predict_proba failed: {exc}",
+                            RuntimeWarning
+                        )
             if n_valid > 0:
                 out[:, i] = s / n_valid
-        return out
+        return self.expand_labels(out, dtype=np.float64)
 
 
 class MLkNNClassifier(BaseClassifier):
     pass
 class MLSAkNNClassifier(BaseClassifier):
-    def __init__(self, n_labels, max_window_size=500, min_window_size=50, penalty=1.0, reduction_ratio=0.5, metric='subset_accuracy', k_history_size=100):
-        super().__init__()
+    def __init__(self, n_labels, max_window_size=500, min_window_size=50,
+                 penalty=1.0, reduction_ratio=0.5, metric='subset_accuracy',
+                 k_history_size=100, feature_indices=None, label_indices=None,
+                 global_n_labels=None):
+        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
         self.classifier_type = "MLSAkNN"
-        self.n_labels = n_labels
         from MLSAkNN import MLSAkNN
         self.model = MLSAkNN(
             max_window_size=max_window_size,
@@ -421,23 +521,36 @@ class MLSAkNNClassifier(BaseClassifier):
 
     def fit(self, X, Y):
         for x, y in zip(X, Y):
-            self.model.partial_fit(x, y)
+            self.model.partial_fit(self.project_features(x), self.project_labels(y))
 
     def partial_fit(self, x, y):
-        self.model.partial_fit(x, y)
+        self.model.partial_fit(self.project_features(x), self.project_labels(y))
 
     def predict(self, x):
-        return self.model.predict(x)
+        pred = self.model.predict(self.project_features(x))
+        if self.label_indices is None:
+            return pred
+        return self.expand_labels(pred, dtype=np.int32).tolist()
 
     def predict_proba(self, x):
-        return np.asarray(self.model.predict_proba(x), dtype=np.float64)
+        proba = np.asarray(self.model.predict_proba(self.project_features(x)), dtype=np.float64)
+        return self.expand_labels(proba, dtype=np.float64)
 
 
 class MLDynED:
     
     def __init__(self, n_labels, pool_size=50, active_size=10,
                  lambda_init=.6, lambda_delta=0.1, window_size=500,
-                 theta=500, fbeta=0.5):
+                 theta=500, fbeta=0.5, use_feature_label_subspaces=True,
+                 min_label_coverage=2, feature_subspace_ratio=0.7,
+                 error_similarity_weight=0.6, feature_overlap_weight=0.2,
+                 label_overlap_weight=0.2,
+                 ensure_precision_family_coverage=True,
+                 use_label_groups=True,
+                 use_feature_overlap_similarity=True,
+                 use_label_overlap_similarity=True,
+                 use_label_coverage_constraint=True,
+                 use_component_adwin=False):
         self.n_labels = n_labels
         self.pool_size = pool_size
         self.active_size = active_size
@@ -446,6 +559,21 @@ class MLDynED:
         self.window_size = window_size
         self.theta = theta
         self.fbeta = fbeta
+        self.use_feature_label_subspaces = use_feature_label_subspaces
+        self.use_label_groups = use_label_groups
+        self.min_label_coverage = max(1, int(min_label_coverage))
+        self.feature_subspace_ratio = feature_subspace_ratio
+        self.error_similarity_weight = error_similarity_weight
+        self.feature_overlap_weight = feature_overlap_weight
+        self.label_overlap_weight = label_overlap_weight
+        self.ensure_precision_family_coverage = ensure_precision_family_coverage
+        self.use_feature_overlap_similarity = use_feature_overlap_similarity
+        self.use_label_overlap_similarity = use_label_overlap_similarity
+        self.use_label_coverage_constraint = use_label_coverage_constraint
+        self.use_component_adwin = use_component_adwin
+        self.n_features = None
+        self.data_window = deque(maxlen=window_size)
+        self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
 
         self.pool = self._initialize_heterogeneous_pool()
         self.active_ensemble = []
@@ -460,8 +588,6 @@ class MLDynED:
 
         self.lsh_undersampler = LSHUndersampler()
         
-        self.data_window = deque(maxlen=window_size)
-        
         self.classifier_performance = {}  # Maps classifier id to recent example F1
         self.classifier_precision_performance = {}
         self.precision_knn = self._get_precision_knn()
@@ -474,7 +600,6 @@ class MLDynED:
         self._cache_valid = False
         
         self.label_thresholds = [0.5] * n_labels
-        self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
         self.threshold_update_freq = max(500, window_size * 2)  # Update thresholds less frequently
         self._sample_counter = 0
 
@@ -486,25 +611,243 @@ class MLDynED:
             lambda: deque(maxlen=self.precision_mode_history_size))
         self.precision_mode_recall_history = defaultdict(
             lambda: deque(maxlen=self.precision_mode_history_size))
-        
+
+    def _component_subspaces_enabled(self):
+        return bool(self.use_feature_label_subspaces)
+
+    def _warn_component_failure(self, action, classifier, exc):
+        warnings.warn(
+            f"{action} failed for {getattr(classifier, 'id', '<unknown>')}: {exc}",
+            RuntimeWarning
+        )
+
+    def _feature_subspaces_enabled(self):
+        return bool(self.use_feature_label_subspaces)
+
+    def _label_subspaces_enabled(self):
+        return bool(self.use_feature_label_subspaces and self.use_label_groups)
+
+    def _infer_n_features(self, X):
+        X_arr = np.asarray(X)
+        if X_arr.ndim == 1:
+            return int(X_arr.shape[0])
+        if X_arr.ndim >= 2:
+            return int(X_arr.shape[1])
+        return None
+
+    def _update_n_features(self, X):
+        n_features = self._infer_n_features(X)
+        if n_features is not None:
+            self.n_features = n_features
+        return self.n_features
+
+    def _component_n_labels(self, label_indices):
+        if label_indices is None:
+            return self.n_labels
+        return int(len(label_indices))
+
+    def _component_feature_view(self, classifier, x_or_X):
+        return _project_by_indices(x_or_X, classifier.feature_indices)
+
+    def _component_label_view(self, classifier, y_or_Y):
+        return _project_by_indices(y_or_Y, classifier.label_indices)
+
+    def _with_projected_component_data(self, classifier, method_name, x_or_X, y_or_Y):
+        x_view = self._component_feature_view(classifier, x_or_X)
+        y_view = self._component_label_view(classifier, y_or_Y)
+        feature_indices = classifier.feature_indices
+        label_indices = classifier.label_indices
+        classifier.feature_indices = None
+        classifier.label_indices = None
+        try:
+            return getattr(classifier, method_name)(x_view, y_view)
+        finally:
+            classifier.feature_indices = feature_indices
+            classifier.label_indices = label_indices
+
+    def _fit_component(self, classifier, X, Y):
+        return self._with_projected_component_data(classifier, 'fit', X, Y)
+
+    def _partial_fit_component(self, classifier, x, y):
+        return self._with_projected_component_data(classifier, 'partial_fit', x, y)
+
+    def _with_projected_component_features(self, classifier, method_name, x_or_X):
+        x_view = self._component_feature_view(classifier, x_or_X)
+        feature_indices = classifier.feature_indices
+        label_indices = classifier.label_indices
+        classifier.feature_indices = None
+        classifier.label_indices = None
+        try:
+            return getattr(classifier, method_name)(x_view)
+        finally:
+            classifier.feature_indices = feature_indices
+            classifier.label_indices = label_indices
+
+    def _expand_component_output(self, classifier, values, fill_value=0.0,
+                                 dtype=np.float64):
+        arr = np.asarray(values, dtype=dtype)
+        label_indices = classifier.label_indices
+        if label_indices is None:
+            expected = self.n_labels
+            if arr.ndim in (1, 2) and arr.shape[-1] != expected:
+                raise ValueError(
+                    f"{classifier.id} returned {arr.shape[-1]} labels; expected {expected}."
+                )
+            return arr
+
+        label_indices = np.asarray(label_indices, dtype=np.int64)
+        local_size = len(label_indices)
+        if arr.ndim not in (1, 2):
+            raise ValueError("Expected a 1D or 2D component output.")
+        if arr.shape[-1] == self.n_labels:
+            return arr
+        if arr.shape[-1] != local_size:
+            raise ValueError(
+                f"{classifier.id} returned {arr.shape[-1]} labels; expected "
+                f"{local_size} local labels or {self.n_labels} global labels."
+            )
+        return _expand_by_indices(
+            arr,
+            label_indices,
+            self.n_labels,
+            fill_value=fill_value,
+            dtype=dtype
+        )
+
+    def _component_predict_proba_global(self, classifier, x):
+        local_proba = self._with_projected_component_features(
+            classifier, 'predict_proba', x
+        )
+        global_proba = self._expand_component_output(
+            classifier,
+            np.asarray(local_proba, dtype=np.float64).ravel(),
+            fill_value=0.0,
+            dtype=np.float64
+        )
+        return global_proba, self._component_label_mask(classifier)
+
+    def _component_predict_proba_batch_global(self, classifier, X):
+        local_proba = self._with_projected_component_features(
+            classifier, 'predict_proba_batch', X
+        )
+        global_proba = self._expand_component_output(
+            classifier,
+            local_proba,
+            fill_value=0.0,
+            dtype=np.float64
+        )
+        if global_proba.ndim != 2:
+            raise ValueError(f"{classifier.id} batch probabilities must be 2D.")
+        return global_proba, self._component_label_mask(classifier)
+
+    def _label_group_count_for_components(self, n_components):
+        if self.n_labels == 0:
+            return 0
+        target = max(1, int(n_components) // self.min_label_coverage)
+        return int(np.clip(target, 1, self.n_labels))
+
+    def _initial_label_subspaces(self, n_components):
+        if not self._label_subspaces_enabled():
+            return [None] * n_components
+
+        n_groups = self._label_group_count_for_components(n_components)
+        groups = self._generate_label_groups(n_groups=n_groups)
+        if not groups:
+            return [None] * n_components
+
+        return [
+            np.asarray(groups[i % len(groups)], dtype=np.int64)
+            for i in range(n_components)
+        ]
+
+    def _label_coverage_counts(self):
+        counts = np.zeros(self.n_labels, dtype=np.int32)
+        for clf in getattr(self, 'pool', []):
+            mask = self._component_label_mask(clf)
+            counts += mask.astype(np.int32)
+        return counts
+
+    def _choose_label_indices_for_new_component(self):
+        if not self._label_subspaces_enabled():
+            return None
+
+        n_groups = self._label_group_count_for_components(max(1, self.pool_size))
+        groups = self._generate_label_groups(n_groups=n_groups)
+        if not groups:
+            return None
+
+        coverage = self._label_coverage_counts()
+
+        def group_score(group):
+            group = np.asarray(group, dtype=np.int64)
+            group_coverage = coverage[group]
+            return (
+                float(np.min(group_coverage)),
+                float(np.mean(group_coverage)),
+                int(len(group))
+            )
+
+        return np.asarray(min(groups, key=group_score), dtype=np.int64)
+
+    def _choose_feature_indices(self):
+        if not self._feature_subspaces_enabled() or self.n_features is None:
+            return None
+
+        n_features = int(self.n_features)
+        if n_features <= 0:
+            return None
+
+        ratio = float(np.clip(self.feature_subspace_ratio, 0.5, 0.8))
+        subspace_size = int(round(n_features * ratio))
+        subspace_size = int(np.clip(subspace_size, 1, n_features))
+        if subspace_size >= n_features:
+            return np.arange(n_features, dtype=np.int64)
+
+        return np.sort(
+            np.random.choice(n_features, size=subspace_size, replace=False)
+        ).astype(np.int64)
+
+    def _assign_missing_feature_subspaces(self, classifiers=None):
+        if not self._feature_subspaces_enabled() or self.n_features is None:
+            return
+
+        if classifiers is None:
+            classifiers = self.pool
+
+        for clf in classifiers:
+            if clf.feature_indices is None:
+                clf.feature_indices = self._choose_feature_indices()
+
     def _initialize_heterogeneous_pool(self):
         pool = []
+        label_subspaces = self._initial_label_subspaces(self.pool_size)
 
         n_knn = max(1, int(round(self.pool_size * 0.25))) if self.pool_size > 1 else 0
         n_mlht = self.pool_size - n_knn
         for i in range(n_mlht):
-            clf = MLHT(self.n_labels)
+            label_indices = label_subspaces[len(pool)]
+            clf = MLHT(
+                self._component_n_labels(label_indices),
+                feature_indices=self._choose_feature_indices(),
+                label_indices=label_indices,
+                global_n_labels=self.n_labels
+            )
             clf.id = f"MLHT_{i}"
             pool.append(clf)
 
         for i in range(n_knn):
-            clf = self._make_knn_classifier(i)
+            label_indices = label_subspaces[len(pool)]
+            clf = self._make_knn_classifier(
+                i,
+                feature_indices=self._choose_feature_indices(),
+                label_indices=label_indices
+            )
             clf.id = f"MLSAkNN_{i}"
             pool.append(clf)
 
         return pool
 
-    def _make_knn_classifier(self, idx):
+    def _make_knn_classifier(self, idx, feature_indices=None, label_indices=None):
         window_options = [
             self.window_size,
             max(50, int(self.window_size * 0.75)),
@@ -528,13 +871,16 @@ class MLDynED:
         min_window_size = min(50, max(10, max_window_size // 2))
 
         return MLSAkNNClassifier(
-            self.n_labels,
+            self._component_n_labels(label_indices),
             max_window_size=max_window_size,
             min_window_size=min_window_size,
             penalty=penalties[cfg_idx],
             reduction_ratio=reductions[cfg_idx],
             metric=metrics[cfg_idx],
-            k_history_size=k_histories[cfg_idx]
+            k_history_size=k_histories[cfg_idx],
+            feature_indices=feature_indices,
+            label_indices=label_indices,
+            global_n_labels=self.n_labels
         )
 
     def _get_precision_knn(self):
@@ -560,6 +906,39 @@ class MLDynED:
         tp, _, fn = _example_counts(y_true, y_pred)
         return 0.0 if tp + fn == 0 else float(tp / (tp + fn))
 
+    def _component_metric_views(self, classifier, y_true, y_pred):
+        y_true_arr = np.asarray(y_true)
+        y_pred_arr = np.asarray(y_pred)
+        label_indices = classifier.label_indices
+        if label_indices is None:
+            return y_true_arr, y_pred_arr
+
+        label_indices = np.asarray(label_indices, dtype=np.int64)
+        y_true_view = y_true_arr[label_indices]
+        if y_pred_arr.shape[0] == self.n_labels:
+            y_pred_view = y_pred_arr[label_indices]
+        else:
+            y_pred_view = y_pred_arr
+        return y_true_view, y_pred_view
+
+    def _component_example_f1(self, classifier, y_true, y_pred):
+        y_true_view, y_pred_view = self._component_metric_views(classifier, y_true, y_pred)
+        return self._example_f1(y_true_view, y_pred_view)
+
+    def _component_example_precision(self, classifier, y_true, y_pred):
+        y_true_view, y_pred_view = self._component_metric_views(classifier, y_true, y_pred)
+        return self._example_precision(y_true_view, y_pred_view)
+
+    def _component_error_vector(self, classifier, y_true, y_pred):
+        y_true_view, y_pred_view = self._component_metric_views(classifier, y_true, y_pred)
+        errors = (y_true_view != y_pred_view).astype(np.int32)
+        if classifier.label_indices is None:
+            return errors
+
+        out = np.zeros(self.n_labels, dtype=np.int32)
+        out[np.asarray(classifier.label_indices, dtype=np.int64)] = errors
+        return out
+
     def _update_label_stats(self, y):
         y_arr = np.asarray(y, dtype=np.float64)
         if y_arr.ndim == 1:
@@ -574,6 +953,111 @@ class MLDynED:
             return np.full(self.n_labels, 1.0 / max(1, self.n_labels), dtype=np.float64)
         return (self.label_positive_counts + 1.0) / (self.label_observation_count + 2.0)
 
+    def _recent_label_matrix(self):
+        if len(self.data_window) > 0:
+            labels = [item[1] for item in self.data_window]
+        else:
+            labels = list(self.label_history)
+
+        if len(labels) == 0:
+            return np.empty((0, self.n_labels), dtype=np.int32)
+
+        Y = np.asarray(labels, dtype=np.float64)
+        if Y.ndim == 1:
+            Y = Y.reshape(1, -1)
+
+        if Y.shape[1] != self.n_labels:
+            aligned = np.zeros((Y.shape[0], self.n_labels), dtype=np.float64)
+            n_cols = min(Y.shape[1], self.n_labels)
+            aligned[:, :n_cols] = Y[:, :n_cols]
+            Y = aligned
+
+        return (Y > 0).astype(np.int32)
+
+    def _compute_label_similarity_matrix(self, Y_recent=None):
+        if self.n_labels == 0:
+            return np.zeros((0, 0), dtype=np.float64)
+
+        if Y_recent is None:
+            Y_recent = self._recent_label_matrix()
+
+        Y = np.asarray(Y_recent, dtype=np.float64)
+        if Y.size == 0:
+            return np.eye(self.n_labels, dtype=np.float64)
+        if Y.ndim == 1:
+            Y = Y.reshape(1, -1)
+
+        if Y.shape[1] != self.n_labels:
+            aligned = np.zeros((Y.shape[0], self.n_labels), dtype=np.float64)
+            n_cols = min(Y.shape[1], self.n_labels)
+            aligned[:, :n_cols] = Y[:, :n_cols]
+            Y = aligned
+
+        cooccurrence = Y.T @ Y
+        positive_counts = np.diag(cooccurrence)
+        union = positive_counts[:, None] + positive_counts[None, :] - cooccurrence
+        similarity = _safe_divide(cooccurrence, union)
+        np.fill_diagonal(similarity, 1.0)
+        return np.nan_to_num(similarity, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _balanced_label_groups(self, n_groups):
+        labels = np.arange(self.n_labels, dtype=np.int64)
+        return [
+            group.astype(np.int64)
+            for group in np.array_split(labels, n_groups)
+            if len(group) > 0
+        ]
+
+    def _ensure_label_group_coverage(self, groups):
+        covered = set()
+        for group in groups:
+            covered.update(int(label_idx) for label_idx in group)
+
+        missing = [label_idx for label_idx in range(self.n_labels) if label_idx not in covered]
+        if missing:
+            groups = list(groups)
+            for label_idx in missing:
+                groups.append(np.array([label_idx], dtype=np.int64))
+        return groups
+
+    def _generate_label_groups(self, n_groups=None, min_history=None, random_state=0):
+        if self.n_labels == 0:
+            return []
+
+        if n_groups is None:
+            n_groups = min(self.active_size, self.n_labels)
+        n_groups = int(np.clip(n_groups, 1, self.n_labels))
+
+        Y_recent = self._recent_label_matrix()
+        if min_history is None:
+            min_history = max(5, min(25, 2 * n_groups))
+
+        if Y_recent.shape[0] < min_history or n_groups == 1:
+            groups = self._balanced_label_groups(n_groups)
+            return self._ensure_label_group_coverage(groups)
+
+        similarity = self._compute_label_similarity_matrix(Y_recent)
+
+        try:
+            kmeans = KMeans(n_clusters=n_groups, n_init=3, max_iter=50,
+                            random_state=random_state)
+            cluster_ids = kmeans.fit_predict(similarity)
+        except Exception as exc:
+            warnings.warn(f"Falling back to balanced label groups: {exc}", RuntimeWarning)
+            groups = self._balanced_label_groups(n_groups)
+            return self._ensure_label_group_coverage(groups)
+
+        groups = []
+        for cluster_id in range(n_groups):
+            group = np.flatnonzero(cluster_ids == cluster_id).astype(np.int64)
+            if len(group) > 0:
+                groups.append(group)
+
+        # KMeans partitions observed labels, but keep a guard so rare labels are never lost.
+        groups = self._ensure_label_group_coverage(groups)
+        groups.sort(key=lambda group: int(group[0]) if len(group) > 0 else self.n_labels)
+        return groups
+
     def _relevance(self, classifier):
         return np.mean(self.classifier_performance.get(classifier.id, [0.5]))
 
@@ -587,29 +1071,141 @@ class MLDynED:
             return self._relevance(classifier)
 
         return np.mean(perf)
-    
+
+    def _full_or_index_mask(self, indices, universe_size):
+        if universe_size is None:
+            if indices is None:
+                return np.ones(0, dtype=bool)
+            indices_arr = np.asarray(indices, dtype=np.int64)
+            if len(indices_arr) == 0:
+                return np.zeros(0, dtype=bool)
+            universe_size = int(np.max(indices_arr) + 1)
+
+        mask = np.zeros(int(universe_size), dtype=bool)
+        if indices is None:
+            mask[:] = True
+        else:
+            mask[np.asarray(indices, dtype=np.int64)] = True
+        return mask
+
+    def _mask_jaccard(self, mask1, mask2):
+        mask1 = np.asarray(mask1, dtype=bool)
+        mask2 = np.asarray(mask2, dtype=bool)
+        if mask1.shape[0] != mask2.shape[0]:
+            n = max(mask1.shape[0], mask2.shape[0])
+            padded1 = np.zeros(n, dtype=bool)
+            padded2 = np.zeros(n, dtype=bool)
+            padded1[:mask1.shape[0]] = mask1
+            padded2[:mask2.shape[0]] = mask2
+            mask1, mask2 = padded1, padded2
+
+        union = np.sum(mask1 | mask2)
+        if union == 0:
+            return 1.0
+        return float(np.sum(mask1 & mask2) / union)
+
+    def _component_feature_mask(self, classifier):
+        universe_size = self.n_features
+        if universe_size is None and classifier.feature_indices is not None:
+            universe_size = int(np.max(classifier.feature_indices) + 1)
+        return self._full_or_index_mask(classifier.feature_indices, universe_size)
+
+    def _component_label_mask(self, classifier):
+        return self._full_or_index_mask(classifier.label_indices, self.n_labels)
+
+    def _component_feature_overlap(self, clf1, clf2):
+        if self.n_features is None and (
+            clf1.feature_indices is None or clf2.feature_indices is None
+        ):
+            if clf1.feature_indices is None and clf2.feature_indices is None:
+                return 1.0
+            known = (
+                clf2.feature_indices if clf1.feature_indices is None
+                else clf1.feature_indices
+            )
+            if known is None or len(known) == 0:
+                return 1.0
+            universe_size = int(np.max(known) + 1)
+            mask1 = self._full_or_index_mask(clf1.feature_indices, universe_size)
+            mask2 = self._full_or_index_mask(clf2.feature_indices, universe_size)
+            return self._mask_jaccard(mask1, mask2)
+
+        return self._mask_jaccard(
+            self._component_feature_mask(clf1),
+            self._component_feature_mask(clf2)
+        )
+
+    def _component_label_overlap(self, clf1, clf2):
+        return self._mask_jaccard(
+            self._component_label_mask(clf1),
+            self._component_label_mask(clf2)
+        )
+
+    def _coerce_error_history_array(self, hist, min_len):
+        arr = np.asarray(list(hist)[-min_len:], dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(min_len, -1)
+        return arr
+
+    def _recent_error_similarity(self, clf1, clf2):
+        hist1 = self.error_history.get(clf1.id, [])
+        hist2 = self.error_history.get(clf2.id, [])
+
+        if len(hist1) < 10 or len(hist2) < 10:
+            return 0.3 if clf1.classifier_type == clf2.classifier_type else 0.1
+
+        min_len = min(len(hist1), len(hist2))
+        arr1 = self._coerce_error_history_array(hist1, min_len)
+        arr2 = self._coerce_error_history_array(hist2, min_len)
+
+        n_cols = max(arr1.shape[1], arr2.shape[1], self.n_labels)
+        if arr1.shape[1] != n_cols:
+            padded = np.zeros((arr1.shape[0], n_cols), dtype=arr1.dtype)
+            padded[:, :arr1.shape[1]] = arr1
+            arr1 = padded
+        if arr2.shape[1] != n_cols:
+            padded = np.zeros((arr2.shape[0], n_cols), dtype=arr2.dtype)
+            padded[:, :arr2.shape[1]] = arr2
+            arr2 = padded
+
+        label_union = self._component_label_mask(clf1) | self._component_label_mask(clf2)
+        if label_union.shape[0] != n_cols:
+            padded = np.zeros(n_cols, dtype=bool)
+            padded[:min(label_union.shape[0], n_cols)] = label_union[:n_cols]
+            label_union = padded
+
+        if not np.any(label_union):
+            return 1.0
+
+        mean_hamming_dist = np.mean(arr1[:, label_union] != arr2[:, label_union])
+        return float(np.clip(1.0 - mean_hamming_dist, 0.0, 1.0))
+
+    def _similarity_weights(self):
+        weights = np.array([
+            self.error_similarity_weight,
+            self.feature_overlap_weight if self.use_feature_overlap_similarity else 0.0,
+            self.label_overlap_weight if self.use_label_overlap_similarity else 0.0
+        ], dtype=np.float64)
+        weights = np.maximum(weights, 0.0)
+        total = float(np.sum(weights))
+        if total == 0.0:
+            return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return weights / total
+
     def _similarity(self, clf1, clf2):
         id1, id2 = clf1.id, clf2.id
         
         cache_key = (min(id1, id2), max(id1, id2))  # Symmetric key
         if self._cache_valid and cache_key in self._similarity_cache:
             return self._similarity_cache[cache_key]
-        
-        hist1 = self.error_history.get(id1, [])
-        hist2 = self.error_history.get(id2, [])
-        
-        if len(hist1) < 10 or len(hist2) < 10:
-            sim = 0.3 if clf1.classifier_type == clf2.classifier_type else 0.1
-            self._similarity_cache[cache_key] = sim
-            return sim
-        
-        min_len = min(len(hist1), len(hist2))
-        arr1 = np.array(list(hist1)[-min_len:])
-        arr2 = np.array(list(hist2)[-min_len:])
-        
-        mean_hamming_dist = np.mean(arr1 != arr2)
-        sim = 1.0 - mean_hamming_dist
-        
+
+        error_sim = self._recent_error_similarity(clf1, clf2)
+        feature_overlap = self._component_feature_overlap(clf1, clf2)
+        label_overlap = self._component_label_overlap(clf1, clf2)
+        weights = self._similarity_weights()
+        sim = float(np.dot(weights, [error_sim, feature_overlap, label_overlap]))
+        sim = float(np.clip(sim, 0.0, 1.0))
+
         self._similarity_cache[cache_key] = sim
         return sim
     
@@ -629,10 +1225,26 @@ class MLDynED:
         for clf in self.pool:
             try:
                 preds = clf.predict_batch(X_win)
-                errors = np.mean(preds != Y_win, axis=1)
-            except Exception:
-                errors = np.ones(len(window))
-            error_vectors[clf.id] = errors
+                preds_arr = np.asarray(preds)
+                if clf.label_indices is None:
+                    errors = (preds_arr != Y_win).astype(np.int32)
+                elif preds_arr.ndim == 2 and preds_arr.shape[1] == self.n_labels:
+                    errors = np.zeros((len(window), self.n_labels), dtype=np.int32)
+                    label_indices = np.asarray(clf.label_indices, dtype=np.int64)
+                    errors[:, label_indices] = (
+                        preds_arr[:, label_indices] != Y_win[:, label_indices]
+                    ).astype(np.int32)
+                else:
+                    label_indices = np.asarray(clf.label_indices, dtype=np.int64)
+                    local_errors = (
+                        preds_arr != Y_win[:, label_indices]
+                    ).astype(np.int32)
+                    errors = np.zeros((len(window), self.n_labels), dtype=np.int32)
+                    errors[:, label_indices] = local_errors
+            except Exception as exc:
+                self._warn_component_failure("Prediction-error computation", clf, exc)
+                errors = np.ones((len(window), self.n_labels), dtype=np.int32)
+            error_vectors[clf.id] = errors.reshape(-1)
         return error_vectors
 
     def _cluster_and_select_candidates(self, cls_s=None):
@@ -696,9 +1308,109 @@ class MLDynED:
                 break
 
 
-        selected = self._ensure_precision_family_coverage(selected)
+        if self.use_label_coverage_constraint:
+            selected = self._ensure_active_label_coverage(selected)
+        if self.ensure_precision_family_coverage:
+            selected = self._ensure_precision_family_coverage(selected)
         self._cache_valid = True
         return selected
+
+    def _active_label_coverage_counts(self, classifiers):
+        counts = np.zeros(self.n_labels, dtype=np.int32)
+        for clf in classifiers:
+            counts += self._component_label_mask(clf).astype(np.int32)
+        return counts
+
+    def _active_label_coverage_targets(self):
+        pool_counts = self._active_label_coverage_counts(self.pool)
+        return np.minimum(pool_counts, self.min_label_coverage).astype(np.int32)
+
+    def _label_coverage_deficit(self, counts, targets):
+        return np.maximum(targets - counts, 0)
+
+    def _candidate_label_coverage_gain(self, classifier, deficit):
+        mask = self._component_label_mask(classifier).astype(np.int32)
+        return int(np.sum(np.minimum(mask, deficit)))
+
+    def _coverage_repair_candidates(self, selected):
+        return [clf for clf in self.pool if clf not in selected]
+
+    def _ensure_active_label_coverage(self, selected):
+        if self.n_labels == 0 or len(self.pool) == 0:
+            return selected
+
+        selected = list(selected)
+        targets = self._active_label_coverage_targets()
+        if not np.any(targets):
+            return selected
+
+        while len(selected) < min(self.active_size, len(self.pool)):
+            counts = self._active_label_coverage_counts(selected)
+            deficit = self._label_coverage_deficit(counts, targets)
+            if not np.any(deficit):
+                break
+
+            candidates = self._coverage_repair_candidates(selected)
+            if not candidates:
+                break
+
+            best = max(
+                candidates,
+                key=lambda clf: (
+                    self._candidate_label_coverage_gain(clf, deficit),
+                    self._relevance(clf)
+                )
+            )
+            if self._candidate_label_coverage_gain(best, deficit) <= 0:
+                break
+            selected.append(best)
+
+        while len(selected) > 0:
+            counts = self._active_label_coverage_counts(selected)
+            deficit = self._label_coverage_deficit(counts, targets)
+            current_deficit = int(np.sum(deficit))
+            if current_deficit == 0:
+                break
+
+            candidates = self._coverage_repair_candidates(selected)
+            if not candidates:
+                break
+
+            best_swap = None
+            best_score = None
+            for incoming in candidates:
+                incoming_mask = self._component_label_mask(incoming).astype(np.int32)
+                for replace_idx, outgoing in enumerate(selected):
+                    outgoing_mask = self._component_label_mask(outgoing).astype(np.int32)
+                    new_counts = counts + incoming_mask - outgoing_mask
+                    new_deficit = int(np.sum(self._label_coverage_deficit(new_counts, targets)))
+                    improvement = current_deficit - new_deficit
+                    if improvement <= 0:
+                        continue
+
+                    score = (
+                        improvement,
+                        self._candidate_label_coverage_gain(incoming, deficit),
+                        self._relevance(incoming),
+                        -self._relevance(outgoing)
+                    )
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_swap = (replace_idx, incoming)
+
+            if best_swap is None:
+                break
+
+            replace_idx, incoming = best_swap
+            selected[replace_idx] = incoming
+
+        return selected
+
+    def _coverage_deficit_total(self, selected, targets=None):
+        if targets is None:
+            targets = self._active_label_coverage_targets()
+        counts = self._active_label_coverage_counts(selected)
+        return int(np.sum(self._label_coverage_deficit(counts, targets)))
 
     def _ensure_precision_family_coverage(self, selected):
         if len(selected) == 0:
@@ -719,28 +1431,83 @@ class MLDynED:
             selected.append(best_knn)
             return selected
 
-        replace_idx = min(
-            range(len(selected)),
-            key=lambda i: self._relevance(selected[i])
-        )
-        selected[replace_idx] = best_knn
+        targets = self._active_label_coverage_targets()
+        current_counts = self._active_label_coverage_counts(selected)
+        current_deficit = self._label_coverage_deficit(current_counts, targets)
+        best_replace = None
+        best_score = None
+        for idx, outgoing in enumerate(selected):
+            candidate_selection = list(selected)
+            candidate_selection[idx] = best_knn
+            new_counts = self._active_label_coverage_counts(candidate_selection)
+            new_deficit = self._label_coverage_deficit(new_counts, targets)
+            if np.any(new_deficit > current_deficit):
+                continue
+
+            score = (
+                -int(np.sum(new_deficit)),
+                self._relevance(best_knn) - self._relevance(outgoing),
+                -self._relevance(outgoing)
+            )
+            if best_score is None or score > best_score:
+                best_score = score
+                best_replace = idx
+
+        if best_replace is not None:
+            selected[best_replace] = best_knn
         return selected
     
     def _train_new_classifier(self, X, Y):
+        self._update_n_features(X)
+        feature_indices = self._choose_feature_indices()
+        label_indices = self._choose_label_indices_for_new_component()
         clf_type = np.random.choice(['MLHT', 'MLSAkNN'], p=[0.75, 0.25])
 
         if clf_type == 'MLHT':
-            clf = MLHT(self.n_labels)
+            clf = MLHT(
+                self._component_n_labels(label_indices),
+                feature_indices=feature_indices,
+                label_indices=label_indices,
+                global_n_labels=self.n_labels
+            )
         else:
-            clf = self._make_knn_classifier(len(self.pool))
+            clf = self._make_knn_classifier(
+                len(self.pool),
+                feature_indices=feature_indices,
+                label_indices=label_indices
+            )
 
         clf.id = f"{clf_type}_{len(self.pool)}"
-        clf.fit(X, Y)
+        self._fit_component(clf, X, Y)
         
         return clf
 
-    def _build_proba_sources(self, successful, proba_arr):
-        sources = {'ensemble': np.mean(proba_arr, axis=0)}
+    def _aggregate_proba_by_coverage(self, proba_arr, coverage_arr=None):
+        proba_arr = np.asarray(proba_arr, dtype=np.float64)
+        if coverage_arr is None:
+            return np.mean(proba_arr, axis=0)
+
+        coverage_arr = np.asarray(coverage_arr, dtype=bool)
+        proba_sum = np.sum(np.where(coverage_arr, proba_arr, 0.0), axis=0)
+        vote_count = np.sum(coverage_arr, axis=0)
+        out = self._label_priors()
+        covered = vote_count > 0
+        out[covered] = proba_sum[covered] / vote_count[covered]
+        return out
+
+    def _aggregate_batch_proba_by_coverage(self, proba_stack, coverage_stack):
+        proba_stack = np.asarray(proba_stack, dtype=np.float64)
+        coverage_stack = np.asarray(coverage_stack, dtype=bool)
+        proba_sum = np.sum(np.where(coverage_stack, proba_stack, 0.0), axis=0)
+        vote_count = np.sum(coverage_stack, axis=0)
+        priors = self._label_priors()
+        out = np.tile(priors, (proba_stack.shape[1], 1))
+        covered = vote_count > 0
+        out[covered] = proba_sum[covered] / vote_count[covered]
+        return out
+
+    def _build_proba_sources(self, successful, proba_arr, coverage_arr=None):
+        sources = {'ensemble': self._aggregate_proba_by_coverage(proba_arr, coverage_arr)}
 
         if len(successful) > 1:
             precision_order = sorted(
@@ -749,15 +1516,23 @@ class MLDynED:
                 reverse=True
             )
             top_n = min(3, len(precision_order))
-            sources['precision'] = np.mean(proba_arr[precision_order[:top_n]], axis=0)
+            top_idx = precision_order[:top_n]
+            top_coverage = coverage_arr[top_idx] if coverage_arr is not None else None
+            sources['precision'] = self._aggregate_proba_by_coverage(
+                proba_arr[top_idx], top_coverage
+            )
 
         knn_idx = [i for i, clf in enumerate(successful) if clf.classifier_type == 'MLSAkNN']
         if knn_idx:
-            sources['knn'] = np.mean(proba_arr[knn_idx], axis=0)
+            knn_coverage = coverage_arr[knn_idx] if coverage_arr is not None else None
+            sources['knn'] = self._aggregate_proba_by_coverage(
+                proba_arr[knn_idx], knn_coverage
+            )
 
         return sources
 
-    def _add_precision_knn_source(self, sources, successful, proba_arr, x_arr=None):
+    def _add_precision_knn_source(self, sources, successful, proba_arr,
+                                  coverage_arr=None, x_arr=None):
         precision_knn = self._get_precision_knn()
         self.precision_knn = precision_knn
         if precision_knn is None:
@@ -765,16 +1540,24 @@ class MLDynED:
 
         for idx, clf in enumerate(successful):
             if clf is precision_knn:
-                sources['precision_knn'] = proba_arr[idx]
+                if coverage_arr is None:
+                    sources['precision_knn'] = proba_arr[idx]
+                else:
+                    sources['precision_knn'] = self._aggregate_proba_by_coverage(
+                        proba_arr[[idx]], coverage_arr[[idx]]
+                    )
                 return sources
 
         if x_arr is None:
             return sources
 
         try:
-            sources['precision_knn'] = precision_knn.predict_proba(x_arr)
-        except:
-            pass
+            proba, coverage = self._component_predict_proba_global(precision_knn, x_arr)
+            sources['precision_knn'] = self._aggregate_proba_by_coverage(
+                proba[None, :], coverage[None, :]
+            )
+        except Exception as exc:
+            self._warn_component_failure("Precision KNN probability prediction", precision_knn, exc)
         return sources
 
     def _top_k_prediction(self, scores, k):
@@ -886,14 +1669,17 @@ class MLDynED:
 
         proba_dict = {}  # clf.id -> proba array
         proba_list = []
+        coverage_list = []
         successful = []
         for clf in ensemble:
             try:
-                proba = clf.predict_proba(x_arr)
+                proba, coverage = self._component_predict_proba_global(clf, x_arr)
                 proba_list.append(proba)
+                coverage_list.append(coverage)
                 successful.append(clf)
                 proba_dict[clf.id] = proba  # already numpy from predict_proba
-            except:
+            except Exception as exc:
+                self._warn_component_failure("Probability prediction", clf, exc)
                 continue
 
         self._cached_probas = proba_dict
@@ -903,8 +1689,11 @@ class MLDynED:
             return [0] * self.n_labels
 
         proba_arr = np.stack(proba_list)
-        sources = self._build_proba_sources(successful, proba_arr)
-        sources = self._add_precision_knn_source(sources, successful, proba_arr, x_arr)
+        coverage_arr = np.stack(coverage_list)
+        sources = self._build_proba_sources(successful, proba_arr, coverage_arr)
+        sources = self._add_precision_knn_source(
+            sources, successful, proba_arr, coverage_arr, x_arr
+        )
         self._cached_precision_sources = sources
         predictions = self._precision_prediction_from_sources(sources).tolist()
         
@@ -924,18 +1713,29 @@ class MLDynED:
         if len(ensemble) == 0:
             ensemble = self.pool[:3]
 
-        proba_sum = np.zeros((len(X_recent), self.n_labels), dtype=np.float64)
-        n_successful = 0
+        proba_list = []
+        coverage_list = []
         for clf in ensemble:
             try:
-                proba_sum += clf.predict_proba_batch(X_recent)
-                n_successful += 1
-            except:
+                proba, coverage = self._component_predict_proba_batch_global(clf, X_recent)
+                proba_list.append(proba)
+                coverage_list.append(
+                    np.broadcast_to(coverage, (len(X_recent), self.n_labels))
+                )
+            except Exception as exc:
+                warnings.warn(
+                    f"Skipping {getattr(clf, 'id', '<unknown>')} during threshold "
+                    f"optimization: {exc}",
+                    RuntimeWarning
+                )
                 continue
 
-        if n_successful == 0:
+        if not proba_list:
             return
-        proba_arr = proba_sum / n_successful
+        proba_arr = self._aggregate_batch_proba_by_coverage(
+            np.stack(proba_list),
+            np.stack(coverage_list)
+        )
 
         def sums(preds):
             tp_s = np.sum((preds == 1) & (Y_recent == 1), axis=1)
@@ -1024,6 +1824,7 @@ class MLDynED:
             self.precision_mode_recall_history.clear()
 
     def learn_one(self, x, y, y_pred=None):
+        used_internal_prediction = y_pred is None
         if y_pred is None:
             y_pred = self.predict(x)
 
@@ -1032,7 +1833,10 @@ class MLDynED:
         tp, fp, fn = _example_counts(y_t, y_p)
         sample_f1 = 1.0 if tp + fp + fn == 0 else (2 * tp) / (2 * tp + fp + fn)
 
-        cached_sources = getattr(self, '_cached_precision_sources', None)
+        cached_sources = (
+            getattr(self, '_cached_precision_sources', None)
+            if used_internal_prediction else None
+        )
         if cached_sources is not None:
             self._update_precision_modes(cached_sources, y_t)
 
@@ -1044,7 +1848,7 @@ class MLDynED:
             self._optimize_thresholds()
 
         if self._sample_counter % 10 == 0:
-            cached = getattr(self, '_cached_probas', {})
+            cached = getattr(self, '_cached_probas', {}) if used_internal_prediction else {}
             for clf in self.active_ensemble:
                 try:
                     if clf.id in cached:
@@ -1053,8 +1857,8 @@ class MLDynED:
                     else:
                         clf_pred = np.array(clf.predict(x))
 
-                    clf_sa = self._example_f1(y_t, clf_pred)
-                    clf_precision = self._example_precision(y_t, clf_pred)
+                    clf_sa = self._component_example_f1(clf, y_t, clf_pred)
+                    clf_precision = self._component_example_precision(clf, y_t, clf_pred)
 
                     if clf.id not in self.classifier_performance:
                         self.classifier_performance[clf.id] = deque(maxlen=100)
@@ -1066,8 +1870,11 @@ class MLDynED:
 
                     if clf.id not in self.error_history:
                         self.error_history[clf.id] = deque(maxlen=self.history_size)
-                    self.error_history[clf.id].append((y_t != clf_pred).astype(int).tolist())
-                except:
+                    self.error_history[clf.id].append(
+                        self._component_error_vector(clf, y_t, clf_pred).tolist()
+                    )
+                except Exception as exc:
+                    self._warn_component_failure("Performance tracking", clf, exc)
                     continue
 
         self._cached_probas = {}
@@ -1111,17 +1918,18 @@ class MLDynED:
 
         for clf in self.active_ensemble:
             try:
-                clf.partial_fit(x, y)
-            except:
+                self._partial_fit_component(clf, x, y)
+            except Exception as exc:
+                self._warn_component_failure("Online partial_fit", clf, exc)
                 continue
 
         precision_knn = self._get_precision_knn()
         self.precision_knn = precision_knn
         if precision_knn is not None and all(clf is not precision_knn for clf in self.active_ensemble):
             try:
-                precision_knn.partial_fit(x, y)
-            except:
-                pass
+                self._partial_fit_component(precision_knn, x, y)
+            except Exception as exc:
+                self._warn_component_failure("Precision KNN partial_fit", precision_knn, exc)
 
     def _calibrate_initial_precision_modes(self, X, Y):
         if len(X) == 0 or len(self.active_ensemble) == 0:
@@ -1133,24 +1941,34 @@ class MLDynED:
 
         for x, y in zip(X[start:], Y[start:]):
             proba_list = []
+            coverage_list = []
             successful = []
             x_arr = np.asarray(x, dtype=np.float64)
             for clf in ensemble:
                 try:
-                    proba_list.append(clf.predict_proba(x_arr))
+                    proba, coverage = self._component_predict_proba_global(clf, x_arr)
+                    proba_list.append(proba)
+                    coverage_list.append(coverage)
                     successful.append(clf)
-                except:
+                except Exception as exc:
+                    self._warn_component_failure("Initial precision calibration", clf, exc)
                     continue
             if not proba_list:
                 continue
             proba_arr = np.stack(proba_list)
-            sources = self._build_proba_sources(successful, proba_arr)
-            sources = self._add_precision_knn_source(sources, successful, proba_arr, x_arr)
+            coverage_arr = np.stack(coverage_list)
+            sources = self._build_proba_sources(successful, proba_arr, coverage_arr)
+            sources = self._add_precision_knn_source(
+                sources, successful, proba_arr, coverage_arr, x_arr
+            )
             self._update_precision_modes(sources, y)
     
     def fit(self, X, Y, show_progress=True):
+        self._update_n_features(X)
+        self._assign_missing_feature_subspaces()
+
         for clf in tqdm(self.pool, desc="   Training pool", disable=not show_progress):
-            clf.fit(X, Y)
+            self._fit_component(clf, X, Y)
             
         perf_samples = list(zip(X[-10:], Y[-10:]))
         for clf in self.pool:
@@ -1159,8 +1977,8 @@ class MLDynED:
             for x, y in perf_samples:
                 proba = clf.predict_proba(x)
                 pred = (np.asarray(proba) >= 0.5).astype(int)
-                sa = self._example_f1(y, pred)
-                precision = self._example_precision(y, pred)
+                sa = self._component_example_f1(clf, y, pred)
+                precision = self._component_example_precision(clf, y, pred)
                 self.classifier_performance[clf.id].append(sa)
                 self.classifier_precision_performance[clf.id].append(precision)
                 
