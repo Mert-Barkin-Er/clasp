@@ -46,7 +46,62 @@ def parse_arff_value(value):
     return 0 if value in {'', '?'} else value
 
 
+def relation_label_count(relation, n_attrs):
+    relation = str(relation or '').strip().strip("'\"")
+
+    reorder_match = re.search(
+        r"Reorder-R(\d+)-(\d+),1-(\d+)",
+        relation,
+        flags=re.IGNORECASE
+    )
+    if reorder_match is not None:
+        start, end, _ = (int(v) for v in reorder_match.groups())
+        label_count = end - start + 1
+        if 0 < label_count < n_attrs:
+            return label_count
+
+    class_count_match = re.search(
+        r"(?:^|[\s:])-C\s+(-?\d+)(?:\D|$)",
+        relation,
+        flags=re.IGNORECASE
+    )
+    if class_count_match is not None:
+        label_count = abs(int(class_count_match.group(1)))
+        if 0 < label_count < n_attrs:
+            return label_count
+
+    return None
+
+
+def is_label_name(name):
+    return re.match(r"^(class|label)[-_]?\d", str(name), re.IGNORECASE) is not None
+
+
+def split_all_binary_columns(attr_names, relation):
+    label_count = relation_label_count(relation, len(attr_names))
+    if label_count is not None:
+        return attr_names[label_count:], attr_names[:label_count]
+
+    label_cols = [name for name in attr_names if is_label_name(name)]
+    if 0 < len(label_cols) < len(attr_names):
+        label_set = set(label_cols)
+        feature_cols = [name for name in attr_names if name not in label_set]
+        return feature_cols, label_cols
+
+    feature_cols = [
+        name for name in attr_names
+        if re.match(r'^Cluster\d+$', name, re.IGNORECASE)
+    ]
+    if feature_cols:
+        feature_set = set(feature_cols)
+        label_cols = [name for name in attr_names if name not in feature_set]
+        return feature_cols, label_cols
+
+    return [], list(attr_names)
+
+
 def load_arff_without_liac(filepath):
+    relation = ''
     attr_names = []
     attr_types = []
     rows = []
@@ -60,7 +115,9 @@ def load_arff_without_liac(filepath):
 
             lower = line.lower()
             if not in_data:
-                if lower.startswith('@attribute'):
+                if lower.startswith('@relation'):
+                    relation = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ''
+                elif lower.startswith('@attribute'):
                     name, atype = parse_attribute_line(line)
                     attr_names.append(name)
                     attr_types.append(atype)
@@ -81,7 +138,7 @@ def load_arff_without_liac(filepath):
                 row = next(csv.reader([line], skipinitialspace=True))
                 rows.append([parse_arff_value(v) for v in row])
 
-    return pd.DataFrame(rows, columns=attr_names), attr_names, attr_types
+    return pd.DataFrame(rows, columns=attr_names), attr_names, attr_types, relation
 
 
 def load_single_arff(filepath):
@@ -89,6 +146,7 @@ def load_single_arff(filepath):
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
             arff_data = liac_arff.load(f)
 
+        relation = arff_data.get('relation', '')
         attr_names = []
         attr_types = []
         for attr in arff_data['attributes']:
@@ -109,7 +167,7 @@ def load_single_arff(filepath):
 
         df = pd.DataFrame(rows, columns=attr_names)
     else:
-        df, attr_names, attr_types = load_arff_without_liac(filepath)
+        df, attr_names, attr_types, relation = load_arff_without_liac(filepath)
 
     n_attrs = len(attr_names)
     
@@ -132,11 +190,7 @@ def load_single_arff(filepath):
             non_binary_cols.append(name)
     
     if len(non_binary_cols) == 0:
-        for name in attr_names:
-            if re.match(r'^Cluster\d+$', name, re.IGNORECASE):
-                feature_cols.append(name)
-            else:
-                label_cols.append(name)
+        feature_cols, label_cols = split_all_binary_columns(attr_names, relation)
     else:
         label_cols = binary_cols
         feature_cols = non_binary_cols

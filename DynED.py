@@ -542,6 +542,8 @@ class MLDynED:
                  error_similarity_weight=0.6, feature_overlap_weight=0.2,
                  label_overlap_weight=0.2,
                  ensure_precision_family_coverage=True,
+                 label_cluster_ratio=0.10,
+                 min_label_clusters=3,
                  use_label_groups=True,
                  use_feature_overlap_similarity=True,
                  use_label_overlap_similarity=True,
@@ -563,6 +565,8 @@ class MLDynED:
         self.feature_overlap_weight = feature_overlap_weight
         self.label_overlap_weight = label_overlap_weight
         self.ensure_precision_family_coverage = ensure_precision_family_coverage
+        self.label_cluster_ratio = max(0.0, float(label_cluster_ratio))
+        self.min_label_clusters = max(1, int(min_label_clusters))
         self.use_feature_overlap_similarity = use_feature_overlap_similarity
         self.use_label_overlap_similarity = use_label_overlap_similarity
         self.use_label_coverage_constraint = use_label_coverage_constraint
@@ -763,8 +767,15 @@ class MLDynED:
     def _label_group_count_for_components(self, n_components):
         if self.n_labels == 0:
             return 0
-        target = max(1, int(n_components) // self.min_label_coverage)
-        return int(np.clip(target, 1, self.n_labels))
+        if n_components is not None and int(n_components) <= 0:
+            return 0
+
+        max_groups = self.n_labels
+        if n_components is not None:
+            max_groups = min(max_groups, max(1, int(n_components)))
+        min_groups = min(self.min_label_clusters, max_groups)
+        target = max(min_groups, int(np.ceil(self.n_labels * self.label_cluster_ratio)))
+        return int(np.clip(target, 1, max_groups))
 
     def _initial_label_subspaces(self, n_components):
         if not self._label_subspaces_enabled():
@@ -842,20 +853,7 @@ class MLDynED:
         pool = []
         label_subspaces = self._initial_label_subspaces(self.pool_size)
 
-        n_knn = max(1, int(round(self.pool_size * 0.25))) if self.pool_size > 1 else 0
-        n_mlht = self.pool_size - n_knn
-        for i in range(n_mlht):
-            label_indices = label_subspaces[len(pool)]
-            clf = MLHT(
-                self._component_n_labels(label_indices),
-                feature_indices=self._choose_feature_indices(),
-                label_indices=label_indices,
-                global_n_labels=self.n_labels
-            )
-            clf.id = f"MLHT_{i}"
-            pool.append(clf)
-
-        for i in range(n_knn):
+        for i in range(self.pool_size):
             label_indices = label_subspaces[len(pool)]
             clf = self._make_knn_classifier(
                 i,
@@ -1474,23 +1472,13 @@ class MLDynED:
         self._update_n_features(X)
         feature_indices = self._choose_feature_indices()
         label_indices = self._choose_label_indices_for_new_component()
-        clf_type = np.random.choice(['MLHT', 'MLSAkNN'], p=[0.75, 0.25])
+        clf = self._make_knn_classifier(
+            len(self.pool),
+            feature_indices=feature_indices,
+            label_indices=label_indices
+        )
 
-        if clf_type == 'MLHT':
-            clf = MLHT(
-                self._component_n_labels(label_indices),
-                feature_indices=feature_indices,
-                label_indices=label_indices,
-                global_n_labels=self.n_labels
-            )
-        else:
-            clf = self._make_knn_classifier(
-                len(self.pool),
-                feature_indices=feature_indices,
-                label_indices=label_indices
-            )
-
-        clf.id = f"{clf_type}_{len(self.pool)}"
+        clf.id = f"MLSAkNN_{len(self.pool)}"
         self._fit_component(clf, X, Y)
         
         return clf
