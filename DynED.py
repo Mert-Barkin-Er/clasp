@@ -543,7 +543,7 @@ class MLDynED:
                  label_overlap_weight=0.2,
                  ensure_precision_family_coverage=True,
                  label_cluster_ratio=0.10,
-                 min_label_clusters=3,
+                 min_label_clusters=2,
                  use_label_groups=True,
                  use_feature_overlap_similarity=True,
                  use_label_overlap_similarity=True,
@@ -1494,7 +1494,7 @@ class MLDynED:
         vote_count = np.sum(coverage_arr, axis=0)
         out = (
             np.asarray(fallback, dtype=np.float64).copy()
-            if fallback is not None else self._label_priors()
+            if fallback is not None else np.zeros(self.n_labels, dtype=np.float64)
         )
         covered = vote_count > 0
         out[covered] = proba_sum[covered] / vote_count[covered]
@@ -1505,8 +1505,7 @@ class MLDynED:
         coverage_stack = np.asarray(coverage_stack, dtype=bool)
         proba_sum = np.sum(np.where(coverage_stack, proba_stack, 0.0), axis=0)
         vote_count = np.sum(coverage_stack, axis=0)
-        priors = self._label_priors()
-        out = np.tile(priors, (proba_stack.shape[1], 1))
+        out = np.zeros((proba_stack.shape[1], self.n_labels), dtype=np.float64)
         covered = vote_count > 0
         out[covered] = proba_sum[covered] / vote_count[covered]
         return out
@@ -1637,22 +1636,36 @@ class MLDynED:
             float(np.mean(self.precision_mode_recall_history[baseline_mode]))
             if baseline_mode in self.precision_mode_recall_history else 0.0
         )
-
+        recall_floor = max(0.0, 0.5 * baseline_recall)
         recall_safe = {
             mode: hist for mode, hist in eligible.items()
-            if float(np.mean(self.precision_mode_recall_history[mode])) + 1e-12 >= baseline_recall
+            if float(np.mean(self.precision_mode_recall_history[mode])) + 1e-12 >= recall_floor
         }
         if not recall_safe:
             return baseline_mode
 
+        beta = max(float(self.fbeta), 1e-9)
+        beta_sq = beta * beta
+
+        def score(mode):
+            precision = float(np.mean(self.precision_mode_history[mode]))
+            recall = float(np.mean(self.precision_mode_recall_history[mode]))
+            denom = beta_sq * precision + recall
+            fbeta_score = (
+                0.0 if denom <= 0.0
+                else (1.0 + beta_sq) * precision * recall / denom
+            )
+            return (
+                fbeta_score,
+                precision,
+                recall,
+                len(self.precision_mode_history[mode]),
+                mode == baseline_mode
+            )
+
         return max(
             recall_safe,
-            key=lambda mode: (
-                float(np.mean(self.precision_mode_history[mode])),
-                float(np.mean(self.precision_mode_recall_history[mode])),
-                len(self.precision_mode_history[mode]),
-                mode == 'ensemble:threshold'
-            )
+            key=score
         )
 
     def _precision_prediction_from_sources(self, sources):
@@ -1755,18 +1768,23 @@ class MLDynED:
             tp_s, fp_s, fn_s = parts
             precision_s = _safe_divide(tp_s, tp_s + fp_s)
             recall_s = _safe_divide(tp_s, tp_s + fn_s)
-            f1_s = _safe_divide(2 * precision_s * recall_s, precision_s + recall_s)
-            return tuple(float(np.mean(v)) for v in (precision_s, recall_s, f1_s))
+            beta = max(float(self.fbeta), 1e-9)
+            beta_sq = beta * beta
+            fbeta_s = _safe_divide(
+                (1.0 + beta_sq) * precision_s * recall_s,
+                beta_sq * precision_s + recall_s
+            )
+            return tuple(float(np.mean(v)) for v in (precision_s, recall_s, fbeta_s))
 
         def score(metrics_):
-            precision, recall, f1_score = metrics_
-            return (precision, f1_score, recall)
+            precision, recall, fbeta_score = metrics_
+            return (fbeta_score, precision, recall)
 
         current_thresholds = np.asarray(self.label_thresholds, dtype=np.float64)
         current_preds = (proba_arr >= current_thresholds).astype(np.int32)
         current_parts = sums(current_preds)
         current_metrics = metrics(current_parts)
-        recall_floor = current_metrics[1] - 1e-12
+        recall_floor = max(0.0, 0.5 * current_metrics[1])
         best = {
             'thresholds': current_thresholds.copy(),
             'preds': current_preds.copy(),
