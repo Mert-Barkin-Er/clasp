@@ -178,6 +178,9 @@ class MLDynED:
         self.data_window = deque(maxlen=window_size)
         self.label_history = deque(maxlen=window_size)  # Recent true labels for threshold adaptation
 
+        self._next_knn_id = 0
+        self.active_cluster_ensemble = []
+        self.label_knn_pool = self._initialize_label_knn_pool()
         self.pool = self._initialize_heterogeneous_pool()
         self.active_ensemble = []
         self.precision_knn = None
@@ -243,6 +246,42 @@ class MLDynED:
         if label_indices is None:
             return self.n_labels
         return int(len(label_indices))
+
+    def _next_knn_component_id(self, role):
+        component_id = f"MLSAkNN_{role}_{self._next_knn_id}"
+        self._next_knn_id += 1
+        return component_id
+
+    def _component_label_indices(self, classifier):
+        if classifier.label_indices is None:
+            return np.arange(self.n_labels, dtype=np.int64)
+        return np.asarray(classifier.label_indices, dtype=np.int64)
+
+    def _cluster_label_knns(self, classifier):
+        return list(getattr(classifier, 'label_knns', []))
+
+    def _expanded_active_components(self, cluster_classifiers):
+        active = []
+        seen = set()
+        for classifier in cluster_classifiers:
+            for component in [classifier] + self._cluster_label_knns(classifier):
+                component_key = id(component)
+                if component_key in seen:
+                    continue
+                seen.add(component_key)
+                active.append(component)
+        return active
+
+    def _all_pool_components(self):
+        components = []
+        seen = set()
+        for component in list(self.pool) + list(self.label_knn_pool):
+            component_key = id(component)
+            if component_key in seen:
+                continue
+            seen.add(component_key)
+            components.append(component)
+        return components
 
     def _component_feature_view(self, classifier, x_or_X):
         return _project_by_indices(x_or_X, classifier.feature_indices)
@@ -441,11 +480,35 @@ class MLDynED:
             return
 
         if classifiers is None:
-            classifiers = self.pool
+            classifiers = self._all_pool_components()
 
         for clf in classifiers:
             if clf.feature_indices is None:
                 clf.feature_indices = self._choose_feature_indices()
+
+    def _initialize_label_knn_pool(self):
+        label_knns = []
+        for label_idx in range(self.n_labels):
+            label_clf = self._make_knn_classifier(
+                self.pool_size + label_idx,
+                feature_indices=self._choose_feature_indices(),
+                label_indices=np.array([label_idx], dtype=np.int64)
+            )
+            label_clf.id = self._next_knn_component_id("label")
+            label_clf.component_role = "label"
+            label_clf.label_index = int(label_idx)
+            label_knns.append(label_clf)
+        return label_knns
+
+    def _label_knns_for_indices(self, label_indices):
+        if label_indices is None:
+            label_indices = np.arange(self.n_labels, dtype=np.int64)
+        label_knns = []
+        for label_idx in np.asarray(label_indices, dtype=np.int64):
+            label_idx = int(label_idx)
+            if 0 <= label_idx < len(self.label_knn_pool):
+                label_knns.append(self.label_knn_pool[label_idx])
+        return label_knns
 
     def _initialize_heterogeneous_pool(self):
         pool = []
@@ -458,7 +521,9 @@ class MLDynED:
                 feature_indices=self._choose_feature_indices(),
                 label_indices=label_indices
             )
-            clf.id = f"MLSAkNN_{i}"
+            clf.id = self._next_knn_component_id("cluster")
+            clf.component_role = "label_cluster"
+            clf.label_knns = self._label_knns_for_indices(label_indices)
             pool.append(clf)
 
         return pool
@@ -917,7 +982,8 @@ class MLDynED:
         if self.ensure_precision_family_coverage:
             selected = self._ensure_precision_family_coverage(selected)
         self._cache_valid = True
-        return selected
+        self.active_cluster_ensemble = list(selected)
+        return self._expanded_active_components(selected)
 
     def _active_label_coverage_counts(self, classifiers):
         counts = np.zeros(self.n_labels, dtype=np.int32)
@@ -1070,7 +1136,9 @@ class MLDynED:
             label_indices=label_indices
         )
 
-        clf.id = f"MLSAkNN_{len(self.pool)}"
+        clf.id = self._next_knn_component_id("cluster")
+        clf.component_role = "label_cluster"
+        clf.label_knns = self._label_knns_for_indices(label_indices)
         self._fit_component(clf, X, Y)
         
         return clf
@@ -1274,7 +1342,7 @@ class MLDynED:
     
     def predict(self, x):
         if len(self.active_ensemble) == 0:
-            ensemble = self.pool[:self.active_size]
+            ensemble = self._expanded_active_components(self.pool[:self.active_size])
         else:
             ensemble = self.active_ensemble
 
@@ -1322,9 +1390,10 @@ class MLDynED:
 
         X_recent = np.asarray([s[0] for s in recent_samples], dtype=np.float64)
         Y_recent = np.array([s[1] for s in recent_samples])
-        ensemble = self.active_ensemble[:3] if len(self.active_ensemble) >= 3 else self.active_ensemble
+        cluster_ensemble = getattr(self, 'active_cluster_ensemble', [])[:3]
+        ensemble = self._expanded_active_components(cluster_ensemble)
         if len(ensemble) == 0:
-            ensemble = self.pool[:3]
+            ensemble = self._expanded_active_components(self.pool[:3])
 
         proba_list = []
         coverage_list = []
@@ -1584,12 +1653,13 @@ class MLDynED:
     def fit(self, X, Y, show_progress=True):
         self._update_n_features(X)
         self._assign_missing_feature_subspaces()
+        pool_components = self._all_pool_components()
 
-        for clf in tqdm(self.pool, desc="   Training pool", disable=not show_progress):
+        for clf in tqdm(pool_components, desc="   Training pool", disable=not show_progress):
             self._fit_component(clf, X, Y)
             
         perf_samples = list(zip(X[-10:], Y[-10:]))
-        for clf in self.pool:
+        for clf in pool_components:
             self.classifier_performance[clf.id] = deque(maxlen=100)
             self.classifier_precision_performance[clf.id] = deque(maxlen=100)
             for x, y in perf_samples:
