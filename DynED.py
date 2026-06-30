@@ -4,9 +4,6 @@ os.environ["OMP_NUM_THREADS"] = "1"  # Prevent KMeans memory leak on Windows/MKL
 import numpy as np
 from collections import deque, defaultdict
 from river import drift
-from sklearn.neighbors import NearestNeighbors
-from sklearn.linear_model import SGDClassifier
-from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
 import warnings
 from sklearn.exceptions import ConvergenceWarning
@@ -69,69 +66,6 @@ def _expand_by_indices(values, indices, n_labels, fill_value=0, dtype=None):
     raise ValueError("Expected a 1D prediction or 2D prediction batch.")
 
 
-def _coverage_mask(indices, n_labels):
-    mask = np.zeros(int(n_labels), dtype=bool)
-    if indices is None:
-        mask[:] = True
-    else:
-        mask[indices] = True
-    return mask
-
-
-class LSHUndersampler:
-    def __init__(self, n_hash_tables=5, n_hash_bits=8):
-        self.n_hash_tables = n_hash_tables
-        self.n_hash_bits = n_hash_bits
-        self.hash_functions = self._generate_hash_functions()
-        
-    def _generate_hash_functions(self):
-        return [np.random.randn(self.n_hash_bits) for _ in range(self.n_hash_tables)]
-    
-    def _hash_label_vector(self, y, table_idx):
-        y_arr = np.array(y, dtype=np.float64)
-        if len(y_arr) < self.n_hash_bits:
-            y_arr = np.pad(y_arr, (0, self.n_hash_bits - len(y_arr)))
-        else:
-            y_arr = y_arr[:self.n_hash_bits]
-        projection = np.dot(self.hash_functions[table_idx], y_arr)
-        return int(projection > 0)
-    
-    def _get_bucket_key(self, y):
-        keys = [self._hash_label_vector(y, i) for i in range(self.n_hash_tables)]
-        return tuple(keys)
-    
-    def undersample(self, X, Y, target_ratio=0.5):
-        Y_arr = np.array(Y, dtype=np.float64)
-        n_labels = Y_arr.shape[1]
-        if n_labels < self.n_hash_bits:
-            Y_padded = np.pad(Y_arr, ((0, 0), (0, self.n_hash_bits - n_labels)))
-        else:
-            Y_padded = Y_arr[:, :self.n_hash_bits]
-        hash_matrix = np.array(self.hash_functions)  # (n_hash_tables, n_hash_bits)
-        bucket_bits = (Y_padded @ hash_matrix.T > 0).astype(np.int8)  # (n_samples, n_hash_tables)
-
-        buckets = {}
-        for i, row in enumerate(bucket_bits):
-            key = tuple(row)
-            if key not in buckets:
-                buckets[key] = []
-            buckets[key].append(i)
-        
-        bucket_sizes = [len(b) for b in buckets.values()]
-        median_size = int(np.median(bucket_sizes))
-        
-        selected_indices = []
-        for key, indices in buckets.items():
-            if len(indices) > median_size:
-                n_samples = max(median_size, int(len(indices) * target_ratio))
-                selected = np.random.choice(indices, size=min(n_samples, len(indices)), replace=False)
-                selected_indices.extend(selected)
-            else:
-                selected_indices.extend(indices)
-        
-        return [X[i] for i in selected_indices], [Y[i] for i in selected_indices]
-
-
 class BaseClassifier:
     def __init__(self, n_labels=None, feature_indices=None, label_indices=None,
                  global_n_labels=None):
@@ -144,39 +78,11 @@ class BaseClassifier:
         self.global_n_labels = None if global_n_labels is None else int(global_n_labels)
         self.n_labels = 0 if n_labels is None else int(n_labels)
 
-    def _local_label_count(self, n_labels):
-        if self.label_indices is not None:
-            return int(len(self.label_indices))
-        if n_labels is None:
-            return 0
-        return int(n_labels)
-
-    def _global_label_count(self):
-        if self.global_n_labels is not None:
-            return self.global_n_labels
-        if self.label_indices is None:
-            return int(getattr(self, "n_labels", 0))
-        if len(self.label_indices) == 0:
-            return 0
-        return int(np.max(self.label_indices) + 1)
-
     def project_features(self, x_or_X):
         return _project_by_indices(x_or_X, self.feature_indices)
 
     def project_labels(self, y_or_Y):
         return _project_by_indices(y_or_Y, self.label_indices)
-
-    def expand_labels(self, pred_or_proba, fill_value=0, dtype=None):
-        return _expand_by_indices(
-            pred_or_proba,
-            self.label_indices,
-            self._global_label_count(),
-            fill_value=fill_value,
-            dtype=dtype
-        )
-
-    def label_coverage_mask(self):
-        return _coverage_mask(self.label_indices, self._global_label_count())
 
     def fit(self, X, Y):
         raise NotImplementedError
@@ -197,309 +103,6 @@ class BaseClassifier:
         return np.array([self.predict_proba(x) for x in X])
 
 
-def _make_online_binary_clf(random_state: int = 0) -> SGDClassifier:
-    return SGDClassifier(
-        loss="log_loss",
-        penalty="l2",
-        alpha=1e-4,
-        learning_rate="optimal",
-        fit_intercept=True,
-        random_state=random_state,
-        max_iter=5,  # Few iterations since we use partial_fit for online learning
-        tol=None,    # Disable early stopping for speed
-        warm_start=True  # Allow incremental refinement
-    )
-
-
-class MLHT(BaseClassifier):
-    def __init__(self, n_labels, feature_indices=None, label_indices=None,
-                 global_n_labels=None):
-        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
-        self.classifier_type = "MLHT"
-        self.classifiers = [_make_online_binary_clf(i) for i in range(self.n_labels)]
-        self.fitted = np.zeros(self.n_labels, dtype=bool)
-        self.active_labels = set()  # Labels seen with y=1 at least once
-        self._x_buf = None  # Reusable buffer for input
-
-    def fit(self, X, Y):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        Y_arr = np.asarray(self.project_labels(Y), dtype=np.int32)
-        label_sums = Y_arr.sum(axis=0)
-        n_samples = Y_arr.shape[0]
-        trainable = np.where((label_sums > 0) & (label_sums < n_samples))[0]
-        self.active_labels = set(trainable.tolist())
-        
-        for k in trainable:
-            yk = Y_arr[:, k]
-            self.classifiers[k].fit(X_arr, yk)
-            self.fitted[k] = True
-
-    def partial_fit(self, x, y):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        y_arr = np.asarray(self.project_labels(y), dtype=np.int32)
-        
-        new_positives = np.where(y_arr == 1)[0]
-        for k in new_positives:
-            if k not in self.active_labels:
-                self.active_labels.add(k)
-        
-        for k in self.active_labels:
-            self.classifiers[k].partial_fit(x_arr, [int(y_arr[k])], classes=[0, 1])
-            self.fitted[k] = True
-
-    def predict(self, x):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        out = np.zeros(self.n_labels, dtype=np.int32)
-        for k in self.active_labels:
-            if self.fitted[k]:
-                out[k] = int(self.classifiers[k].predict(x_arr)[0])
-        return out.tolist()
-
-    def predict_proba(self, x):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        probs = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
-        for k in self.active_labels:
-            if self.fitted[k]:
-                try:
-                    p = self.classifiers[k].predict_proba(x_arr)[0]
-                    probs[k] = float(p[1]) if len(p) == 2 else 0.0
-                except Exception as exc:
-                    warnings.warn(f"MLHT label {k} predict_proba failed: {exc}",
-                                  RuntimeWarning)
-        return probs
-
-    def predict_batch(self, X):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        out = np.zeros((len(X_arr), self.n_labels), dtype=np.int32)
-        for k in self.active_labels:
-            if self.fitted[k]:
-                out[:, k] = self.classifiers[k].predict(X_arr)
-        return out
-
-    def predict_proba_batch(self, X):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        probs = np.zeros((len(X_arr), self.n_labels), dtype=np.float64)
-        for k in self.active_labels:
-            if self.fitted[k]:
-                try:
-                    p = self.classifiers[k].predict_proba(X_arr)
-                    probs[:, k] = p[:, 1] if p.shape[1] == 2 else 0.0
-                except Exception as exc:
-                    warnings.warn(f"MLHT label {k} batch predict_proba failed: {exc}",
-                                  RuntimeWarning)
-        return probs
-
-
-class RandomizedClassifierChain(BaseClassifier):
-    def __init__(self, n_labels, feature_indices=None, label_indices=None,
-                 global_n_labels=None):
-        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
-        self.classifier_type = "RCC"
-        self.chain_order = np.random.permutation(self.n_labels)
-        self.classifiers = [_make_online_binary_clf(10_000 + i) for i in range(self.n_labels)]
-        self.fitted = [False] * self.n_labels
-        self.n_features: int = 0
-        self._buf: np.ndarray = np.empty(0, dtype=float)
-
-    def _ensure_buf(self, x_1d):
-        if self.n_features == 0:
-            self.n_features = int(x_1d.shape[0])
-            self._buf = np.empty(self.n_features + self.n_labels - 1, dtype=float)
-
-    def fit(self, X, Y):
-        X_arr = np.asarray(self.project_features(X), dtype=float)
-        Y_arr = np.asarray(self.project_labels(Y), dtype=int)
-        n, d = X_arr.shape
-        self.n_features = d
-        self._buf = np.empty(d + self.n_labels - 1, dtype=float)
-        X_aug = X_arr
-        for j, label_idx in enumerate(self.chain_order):
-            yj = Y_arr[:, label_idx]
-            if len(np.unique(yj)) > 1:
-                self.classifiers[j].fit(X_aug, yj)
-                self.fitted[j] = True
-            if j < self.n_labels - 1:
-                col = Y_arr[:, self.chain_order[j]].reshape(n, 1)
-                X_aug = np.concatenate([X_aug, col], axis=1)
-
-    def partial_fit(self, x, y):
-        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
-        y_arr = np.asarray(self.project_labels(y), dtype=int).ravel()
-        self._ensure_buf(x_1d)
-        self._buf[:self.n_features] = x_1d
-        prev = 0
-        for j in range(self.n_labels):
-            label_idx = int(self.chain_order[j])
-            if prev > 0:
-                self._buf[self.n_features:self.n_features + prev] = y_arr[self.chain_order[:prev]]
-            X_view = self._buf[:self.n_features + prev][None, :]
-            self.classifiers[j].partial_fit(X_view, [int(y_arr[label_idx])], classes=[0, 1])
-            self.fitted[j] = True
-            prev += 1
-
-    def predict(self, x):
-        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
-        self._ensure_buf(x_1d)
-        self._buf[:self.n_features] = x_1d
-        preds = [0] * self.n_labels
-        prev_hard_chain = np.zeros(self.n_labels, dtype=int)
-        prev = 0
-        for j in range(self.n_labels):
-            label_idx = int(self.chain_order[j])
-            if prev > 0:
-                self._buf[self.n_features:self.n_features + prev] = prev_hard_chain[:prev]
-            X_view = self._buf[:self.n_features + prev][None, :]
-            p = int(self.classifiers[j].predict(X_view)[0]) if self.fitted[j] else 0
-            preds[label_idx] = p
-            prev_hard_chain[prev] = p
-            prev += 1
-        return np.asarray(preds, dtype=np.int32)
-
-    def predict_proba(self, x):
-        x_1d = np.asarray(self.project_features(x), dtype=float).ravel()
-        self._ensure_buf(x_1d)
-        self._buf[:self.n_features] = x_1d
-        probs = [0.0] * self.n_labels
-        prev_hard_chain = np.zeros(self.n_labels, dtype=int)
-        prev = 0
-        for j in range(self.n_labels):
-            label_idx = int(self.chain_order[j])
-            if prev > 0:
-                self._buf[self.n_features:self.n_features + prev] = prev_hard_chain[:prev]
-            X_view = self._buf[:self.n_features + prev][None, :]
-            if self.fitted[j]:
-                p = self.classifiers[j].predict_proba(X_view)[0]
-                p1 = float(p[1]) if len(p) == 2 else 0.0
-            else:
-                p1 = 0.0
-            probs[label_idx] = p1
-            prev_hard_chain[prev] = 1 if p1 >= 0.5 else 0
-            prev += 1
-        return np.asarray(probs, dtype=np.float64)
-
-
-class BinaryRelevanceEnsemble(BaseClassifier):
-    def __init__(self, n_labels, n_estimators=3, feature_indices=None,
-                 label_indices=None, global_n_labels=None):
-        super().__init__(n_labels, feature_indices, label_indices, global_n_labels)
-        self.classifier_type = "BR"
-        self.n_estimators = n_estimators
-        self.classifiers = [
-            [_make_online_binary_clf(i * 10_000 + j) for j in range(n_estimators)]
-            for i in range(self.n_labels)
-        ]
-        self.fitted = np.zeros((self.n_labels, n_estimators), dtype=bool)
-        self.active_labels = set()
-
-    def fit(self, X, Y):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        Y_arr = np.asarray(self.project_labels(Y), dtype=np.int32)
-        n = len(X_arr)
-        label_sums = Y_arr.sum(axis=0)
-        trainable = np.where((label_sums > 0) & (label_sums < n))[0]
-        self.active_labels = set(trainable.tolist())
-        
-        for i in trainable:
-            yi = Y_arr[:, i]
-            for j in range(self.n_estimators):
-                idx = np.random.choice(n, size=n, replace=True)
-                Xb, yb = X_arr[idx], yi[idx]
-                if yb.sum() > 0 and yb.sum() < n:
-                    self.classifiers[i][j].fit(Xb, yb)
-                    self.fitted[i, j] = True
-
-    def partial_fit(self, x, y):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        y_arr = np.asarray(self.project_labels(y), dtype=np.int32)
-        
-        new_positives = np.where(y_arr == 1)[0]
-        for k in new_positives:
-            if k not in self.active_labels:
-                self.active_labels.add(k)
-        
-        for i in self.active_labels:
-            yi = int(y_arr[i])
-            for j in range(self.n_estimators):
-                k = np.random.poisson(1)  # Oza bagging
-                for _ in range(k):
-                    self.classifiers[i][j].partial_fit(x_arr, [yi], classes=[0, 1])
-                    self.fitted[i, j] = True
-
-    def predict(self, x):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        out = np.zeros(self.n_labels, dtype=np.int32)
-        for i in self.active_labels:
-            votes = 0
-            n_valid = 0
-            for j in range(self.n_estimators):
-                if self.fitted[i, j]:
-                    votes += int(self.classifiers[i][j].predict(x_arr)[0])
-                    n_valid += 1
-            if n_valid > 0 and votes > n_valid / 2:
-                out[i] = 1
-        return out.tolist()
-
-    def predict_proba(self, x):
-        x_arr = np.asarray(self.project_features(x), dtype=np.float64).reshape(1, -1)
-        out = np.zeros(self.n_labels, dtype=np.float64)  # Default 0.0 for inactive
-        for i in self.active_labels:
-            s = 0.0
-            n_valid = 0
-            for j in range(self.n_estimators):
-                if self.fitted[i, j]:
-                    try:
-                        p = self.classifiers[i][j].predict_proba(x_arr)[0]
-                        s += float(p[1]) if len(p) == 2 else 0.0
-                        n_valid += 1
-                    except Exception as exc:
-                        warnings.warn(
-                            f"BR label {i} estimator {j} predict_proba failed: {exc}",
-                            RuntimeWarning
-                        )
-            if n_valid > 0:
-                out[i] = s / n_valid
-        return out
-
-    def predict_batch(self, X):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        n = len(X_arr)
-        out = np.zeros((n, self.n_labels), dtype=np.int32)
-        for i in self.active_labels:
-            votes = np.zeros(n, dtype=np.int32)
-            n_valid = 0
-            for j in range(self.n_estimators):
-                if self.fitted[i, j]:
-                    votes += self.classifiers[i][j].predict(X_arr).astype(np.int32)
-                    n_valid += 1
-            if n_valid > 0:
-                out[:, i] = (votes > n_valid / 2).astype(np.int32)
-        return out
-
-    def predict_proba_batch(self, X):
-        X_arr = np.asarray(self.project_features(X), dtype=np.float64)
-        n = len(X_arr)
-        out = np.zeros((n, self.n_labels), dtype=np.float64)
-        for i in self.active_labels:
-            s = np.zeros(n, dtype=np.float64)
-            n_valid = 0
-            for j in range(self.n_estimators):
-                if self.fitted[i, j]:
-                    try:
-                        p = self.classifiers[i][j].predict_proba(X_arr)
-                        s += p[:, 1] if p.shape[1] == 2 else 0.0
-                        n_valid += 1
-                    except Exception as exc:
-                        warnings.warn(
-                            f"BR label {i} estimator {j} batch predict_proba failed: {exc}",
-                            RuntimeWarning
-                        )
-            if n_valid > 0:
-                out[:, i] = s / n_valid
-        return out
-
-
-class MLkNNClassifier(BaseClassifier):
-    pass
 class MLSAkNNClassifier(BaseClassifier):
     def __init__(self, n_labels, max_window_size=500, min_window_size=50,
                  penalty=1.0, reduction_ratio=0.5, metric='subset_accuracy',
@@ -586,8 +189,6 @@ class MLDynED:
         self._acc_running_count = 0     # Count since last checkpoint
         self._new_component_added = False  # Flag for triggering re-selection
 
-        self.lsh_undersampler = LSHUndersampler()
-        
         self.classifier_performance = {}  # Maps classifier id to recent example F1
         self.classifier_precision_performance = {}
         self.precision_knn = self._get_precision_knn()
@@ -611,9 +212,6 @@ class MLDynED:
             lambda: deque(maxlen=self.precision_mode_history_size))
         self.precision_mode_recall_history = defaultdict(
             lambda: deque(maxlen=self.precision_mode_history_size))
-
-    def _component_subspaces_enabled(self):
-        return bool(self.use_feature_label_subspaces)
 
     def _warn_component_failure(self, action, classifier, exc):
         warnings.warn(
@@ -1416,12 +1014,6 @@ class MLDynED:
             selected[replace_idx] = incoming
 
         return selected
-
-    def _coverage_deficit_total(self, selected, targets=None):
-        if targets is None:
-            targets = self._active_label_coverage_targets()
-        counts = self._active_label_coverage_counts(selected)
-        return int(np.sum(self._label_coverage_deficit(counts, targets)))
 
     def _ensure_precision_family_coverage(self, selected):
         if len(selected) == 0:
