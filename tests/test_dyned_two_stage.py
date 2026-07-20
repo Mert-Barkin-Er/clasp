@@ -8,6 +8,8 @@ from dyned_two_stage import (
     GateWidthTracker,
     OnlineBinaryRelevance,
     OnlineFeatureStandardizer,
+    OnlineRMSScaler,
+    OnlineSparseRMSScaler,
     Stage1MicroClusterPredictor,
     TwoStageLabelClusterModel,
     combine_two_stage_scores,
@@ -39,6 +41,129 @@ class StandardizerTests(unittest.TestCase):
         self.assertAlmostEqual(tracker.effective_sample_size, 2.0)
         expected = np.sqrt(np.log(20.0) / 4.0)
         self.assertAlmostEqual(tracker.hoeffding_bound(), expected)
+
+    def test_rms_scaler_is_cumulative_read_only_and_preserves_zeros(self):
+        scaler = OnlineRMSScaler(
+            n_features=2, decay_rate=0.0, clip_value=10.0
+        )
+        scaler.update([3.0, 0.0], timestamp=1)
+        before = pickle.dumps(scaler)
+        np.testing.assert_allclose(scaler.transform([6.0, 0.0]), [2.0, 0.0])
+        self.assertEqual(before, pickle.dumps(scaler))
+
+        scaler.update([0.0, 4.0], timestamp=2)
+        np.testing.assert_allclose(
+            scaler.transform([3.0, 4.0]),
+            [np.sqrt(2.0), np.sqrt(2.0)],
+        )
+        self.assertEqual(scaler.weight, 2.0)
+        self.assertEqual(scaler.diagnostics()["kind"], "rms")
+
+    def test_rms_scaler_clips_and_rejects_invalid_configuration(self):
+        scaler = OnlineRMSScaler(n_features=2, clip_value=3.0)
+        np.testing.assert_array_equal(
+            scaler.transform([100.0, -100.0]), [3.0, -3.0]
+        )
+        with self.assertRaises(ValueError):
+            OnlineRMSScaler(decay_rate=np.nan)
+        with self.assertRaises(ValueError):
+            OnlineRMSScaler(clip_value=0.0)
+        with self.assertRaises(ValueError):
+            OnlineRMSScaler(scale_floor=0.0)
+
+        floored = OnlineRMSScaler(
+            n_features=1, scale_floor=0.1, clip_value=None
+        )
+        floored.update([0.001], timestamp=1)
+        np.testing.assert_allclose(floored.transform([0.001]), [0.01])
+
+    def test_rms_scaler_is_finite_at_float_max(self):
+        maximum = np.finfo(np.float64).max
+        scaler = OnlineRMSScaler(n_features=1)
+        scaler.update([maximum], timestamp=1)
+        transformed = scaler.transform([maximum])
+        self.assertTrue(np.all(np.isfinite(transformed)))
+        np.testing.assert_allclose(transformed, [1.0])
+
+    def test_rms_scaler_preserves_representable_extreme_decay_history(self):
+        scaler = OnlineRMSScaler(
+            n_features=1, decay_rate=1.0, clip_value=None
+        )
+        maximum = np.finfo(np.float64).max
+        scaler.update([maximum], timestamp=1)
+        scaler.update([1.0], timestamp=2001)
+        transformed = scaler.transform([1.0])
+        expected = 1.0 / (maximum * (2.0 ** -1000))
+        self.assertTrue(np.all(np.isfinite(transformed)))
+        np.testing.assert_allclose(transformed, [expected])
+
+    def test_rms_scaler_saturates_division_before_output_clipping(self):
+        scaler = OnlineRMSScaler(n_features=1, clip_value=10.0)
+        scaler.update([0.0], timestamp=1)
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            transformed = scaler.transform([np.finfo(np.float64).max])
+        np.testing.assert_array_equal(transformed, [10.0])
+
+    def test_rms_scaler_rejects_invalid_feature_dimensions(self):
+        with self.assertRaises(ValueError):
+            OnlineRMSScaler(n_features=1.9)
+        with self.assertRaises(ValueError):
+            OnlineRMSScaler(n_features=-1)
+        with self.assertRaises(ValueError):
+            OnlineBinaryRelevance(2, n_features=1.9)
+
+    def test_sparse_rms_canonicalizes_binary_reference_without_densifying(self):
+        scaler = OnlineSparseRMSScaler(n_features=3)
+        scaler.update([1.0, 0.0, 1.0], timestamp=1)
+        np.testing.assert_array_equal(
+            scaler.transform([1.0, 0.0, 1.0]), [0.0, 0.0, 0.0]
+        )
+        np.testing.assert_array_equal(
+            scaler.transform([0.0, 0.0, 1.0]), [-10.0, 0.0, 0.0]
+        )
+        diagnostic = scaler.diagnostics()
+        self.assertEqual(diagnostic["kind"], "sparse_rms")
+        self.assertEqual(diagnostic["binary_feature_count"], 3)
+        self.assertEqual(diagnostic["inverted_binary_feature_count"], 2)
+
+    def test_sparse_rms_falls_back_to_raw_rms_on_current_nonbinary_value(self):
+        scaler = OnlineSparseRMSScaler(
+            n_features=1, scale_floor=0.01, clip_value=10.0
+        )
+        scaler.update([1.0], timestamp=1)
+        np.testing.assert_allclose(scaler.transform([2.0]), [2.0])
+        before = pickle.dumps(scaler)
+        scaler.transform([2.0])
+        self.assertEqual(before, pickle.dumps(scaler))
+        scaler.update([2.0], timestamp=2)
+        self.assertFalse(bool(scaler.binary_seen[0]))
+        np.testing.assert_allclose(
+            scaler.transform([2.0]), [2.0 / np.sqrt(2.5)]
+        )
+
+    def test_sparse_rms_binary_mass_uses_the_same_lazy_decay(self):
+        scaler = OnlineSparseRMSScaler(
+            n_features=1, decay_rate=1.0, clip_value=None
+        )
+        scaler.update([1.0], timestamp=1)
+        scaler.update([0.0], timestamp=2)
+        self.assertAlmostEqual(scaler.weight, 1.5)
+        self.assertAlmostEqual(scaler.binary_mismatch_mass[0], 1.0)
+        np.testing.assert_allclose(
+            scaler.transform([0.0]), [-np.sqrt(1.5)]
+        )
+
+    def test_sparse_rms_binary_reference_never_flips(self):
+        scaler = OnlineSparseRMSScaler(
+            n_features=1, clip_value=None
+        )
+        scaler.update([1.0], timestamp=1)
+        np.testing.assert_array_equal(scaler.transform([1.0]), [0.0])
+        scaler.update([0.0], timestamp=2)
+        np.testing.assert_array_equal(scaler.transform([1.0]), [0.0])
+        scaler.update([1.0], timestamp=3)
+        np.testing.assert_array_equal(scaler.transform([1.0]), [0.0])
+        np.testing.assert_array_equal(scaler.binary_reference, [1.0])
 
 
 class Stage1Tests(unittest.TestCase):
@@ -252,6 +377,58 @@ class GateTests(unittest.TestCase):
 
 
 class Stage2Tests(unittest.TestCase):
+    def test_rms_preprocessing_is_independent_and_sparse_safe(self):
+        stage2 = OnlineBinaryRelevance(
+            n_labels=2, n_features=2, preprocessing="sparse_rms",
+            scaler_decay=0.0, scaler_clip=10.0,
+        )
+        stage2.train([100.0, 0.0], [1, 0], ((0, 1),))
+        self.assertEqual(stage2.feature_scaler.n_updates, 1)
+        np.testing.assert_array_equal(
+            stage2.transform_features([0.0, 0.0]), [0.0, 0.0]
+        )
+        np.testing.assert_allclose(
+            stage2.transform_features([100.0, 0.0]), [1.0, 0.0]
+        )
+        diagnostic = stage2.diagnostics()
+        self.assertEqual(diagnostic["preprocessing"], "sparse_rms")
+        self.assertEqual(diagnostic["feature_scaler"]["kind"], "sparse_rms")
+        self.assertEqual(diagnostic["feature_scaler"]["decay_rate"], 0.0)
+
+    def test_rms_scaler_updates_once_per_row_and_survives_label_reset(self):
+        class RecordingLearner:
+            def __init__(self):
+                self.rows = []
+                self.n_updates = 0
+                self.positive_updates = 0
+
+            def predict_proba(self, _x):
+                return 0.5
+
+            def partial_fit(self, x, target):
+                self.rows.append(np.asarray(x).copy())
+                self.n_updates += 1
+                self.positive_updates += int(target)
+                return self
+
+        stage2 = OnlineBinaryRelevance(
+            n_labels=3, n_features=2,
+            model_factory=lambda _label: RecordingLearner(),
+            preprocessing="sparse_rms",
+        )
+        partition = ((0, 1, 2),)
+        stage2.train([4.0, 0.0], [1, 0, 1], partition)
+        stage2.train([4.0, 0.0], [0, 1, 0], partition)
+        self.assertEqual(stage2.feature_scaler.n_updates, 2)
+        for learner in stage2.models:
+            self.assertEqual(learner.n_updates, 2)
+            np.testing.assert_array_equal(learner.rows[1], [1.0, 0.0])
+
+        scaler_before = pickle.dumps(stage2.feature_scaler)
+        stage2.reset_labels([1])
+        self.assertEqual(scaler_before, pickle.dumps(stage2.feature_scaler))
+        self.assertEqual(stage2.models[1].n_updates, 0)
+
     def test_partition_labels_must_be_exact_integers(self):
         with self.assertRaises(ValueError):
             normalize_partition([[0.9], [1]], 2)
@@ -352,6 +529,36 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(before, after)
         np.testing.assert_allclose(batch[0], single)
         np.testing.assert_allclose(batch[1], single)
+
+    def test_raw_stage2_input_is_independent_from_stage1_coordinates(self):
+        partition = ((0, 1),)
+        stage1 = Stage1MicroClusterPredictor(
+            2, partition=partition, n_features=1, decay_rate=0.0,
+            standardize=True, standardizer_decay=0.0,
+            mature_weight=1.0, theta=100.0,
+        )
+        stage1.standardizer.update([10.0], timestamp=1)
+        stage2 = OnlineBinaryRelevance(
+            2, n_features=1, preprocessing="sparse_rms"
+        )
+        model = TwoStageLabelClusterModel(
+            2, partition=partition, n_features=1,
+            stage1=stage1, stage2=stage2,
+            stage2_input_source="raw",
+        )
+        model.train([12.0], [1, 0], partition)
+
+        # Stage 1 sees a centered value of 2; stage 2 accumulates raw 12.
+        self.assertEqual(stage2.feature_scaler.feature_scale[0], 12.0)
+        np.testing.assert_allclose(stage2.transform_features([12.0]), [1.0])
+
+    def test_rms_stage2_input_defaults_to_raw_coordinates(self):
+        model = TwoStageLabelClusterModel(
+            2, partition=((0, 1),), n_features=1,
+            stage1_kwargs={"standardize": True},
+            stage2_kwargs={"preprocessing": "sparse_rms"},
+        )
+        self.assertEqual(model.stage2_input_source, "raw")
 
     def test_partition_change_remaps_stage1_and_keeps_stage2_models(self):
         old = ((0, 1), (2,))

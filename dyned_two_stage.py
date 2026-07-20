@@ -172,6 +172,28 @@ def _stable_sigmoid(value: float) -> float:
     return exp_value / (1.0 + exp_value)
 
 
+def _safe_scaled_divide(numerator: np.ndarray, denominator: np.ndarray,
+                        clip_value: Optional[float]) -> np.ndarray:
+    """Divide finite arrays without exposing an intermediate overflow."""
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        quotient = np.divide(numerator, denominator)
+    if np.any(np.isnan(quotient)):
+        raise RuntimeError("feature scaling produced an undefined value")
+    saturation = (
+        np.finfo(np.float64).max
+        if clip_value is None else float(clip_value)
+    )
+    quotient = np.nan_to_num(
+        quotient,
+        nan=0.0,
+        posinf=saturation,
+        neginf=-saturation,
+    )
+    if clip_value is not None:
+        quotient = np.clip(quotient, -clip_value, clip_value)
+    return quotient
+
+
 class OnlineFeatureStandardizer:
     """Lazily decayed online per-feature mean and variance.
 
@@ -264,6 +286,252 @@ class OnlineFeatureStandardizer:
             "last_timestamp": self.last_timestamp,
             "n_updates": int(self.n_updates),
         }
+
+
+class OnlineRMSScaler:
+    """Stable, sparse-safe online feature scaling for stage 2.
+
+    Scaling divides each coordinate by its historical root-mean-square value
+    without subtracting a mean, so exact zeros remain zeros.  With the default
+    zero decay, statistics are cumulative and move increasingly slowly.  A
+    finite output clip prevents a newly active rare feature from producing an
+    unbounded first gradient.
+    """
+
+    def __init__(self, n_features: Optional[int] = None,
+                 decay_rate: float = 0.0,
+                 scale_floor: float = 0.01,
+                 clip_value: Optional[float] = 10.0) -> None:
+        if (not np.isfinite(float(decay_rate)) or
+                float(decay_rate) < 0.0):
+            raise ValueError("decay_rate must be finite and non-negative")
+        if (not np.isfinite(float(scale_floor)) or
+                float(scale_floor) <= 0.0):
+            raise ValueError("scale_floor must be finite and positive")
+        if clip_value is not None:
+            if (not np.isfinite(float(clip_value)) or
+                    float(clip_value) <= 0.0):
+                raise ValueError("clip_value must be finite and positive or None")
+        self.n_features = (
+            None if n_features is None
+            else _strict_integer(n_features, "n_features")
+        )
+        if self.n_features is not None and self.n_features < 0:
+            raise ValueError("n_features must be non-negative or None")
+        self.decay_rate = float(decay_rate)
+        self.scale_floor = float(scale_floor)
+        self.clip_value = (
+            None if clip_value is None else float(clip_value)
+        )
+        self.weight = 0.0
+        # Per-feature Blue-style scaled sum of squares. This avoids overflow
+        # from x*x even when x itself is finite and very large.
+        self.feature_scale = None  # type: Optional[np.ndarray]
+        self.scaled_sum_sq = None  # type: Optional[np.ndarray]
+        self.last_timestamp = None  # type: Optional[int]
+        self.n_updates = 0
+
+    def _ensure_dimension(self, x: np.ndarray) -> None:
+        if self.n_features is None:
+            self.n_features = int(x.size)
+        elif x.size != self.n_features:
+            raise ValueError("x has %d features; expected %d" % (
+                x.size, self.n_features
+            ))
+        if self.feature_scale is None:
+            self.feature_scale = np.zeros(
+                self.n_features, dtype=np.float64
+            )
+            self.scaled_sum_sq = np.zeros(
+                self.n_features, dtype=np.float64
+            )
+
+    def _decay_factor(self, timestamp: int) -> float:
+        factor, _root_factor = self._decay_factors(timestamp)
+        return factor
+
+    def _decay_factors(self, timestamp: int) -> Tuple[float, float]:
+        if self.last_timestamp is None:
+            return 1.0, 1.0
+        delta = int(timestamp) - self.last_timestamp
+        if delta < 0:
+            raise ValueError("timestamps must be non-decreasing")
+        # Compute the square-root decay directly. Squaring it may underflow
+        # for the weight while the decayed magnitude is still representable.
+        root_factor = 2.0 ** (-0.5 * self.decay_rate * delta)
+        return root_factor * root_factor, root_factor
+
+    def transform(self, x: Sequence[float]) -> np.ndarray:
+        vector = _as_feature_vector(x, self.n_features)
+        if (self.n_features is None or self.weight <= 0.0 or
+                self.feature_scale is None or self.scaled_sum_sq is None):
+            transformed = vector.copy()
+        else:
+            # The normalized value can exceed one after lazy decay because
+            # the reference scale shrinks by sqrt(decay) while the matching
+            # normalized sum remains unchanged.  Its product with the
+            # reference still equals the true weighted RMS.
+            normalized_mean_square = np.maximum(
+                self.scaled_sum_sq / self.weight, 0.0
+            )
+            rms = self.feature_scale * np.sqrt(normalized_mean_square)
+            effective_scale = np.maximum(rms, self.scale_floor)
+            return _safe_scaled_divide(
+                vector, effective_scale, self.clip_value
+            )
+        if self.clip_value is None:
+            return transformed
+        return np.clip(transformed, -self.clip_value, self.clip_value)
+
+    def update(self, x: Sequence[float], timestamp: int) -> None:
+        vector = _as_feature_vector(x, self.n_features)
+        self._ensure_dimension(vector)
+        numeric_timestamp = _strict_integer(timestamp, "timestamp")
+        factor, root_factor = self._decay_factors(numeric_timestamp)
+        self.weight *= factor
+        # Decay the reference scale instead of the normalized sum.  Both
+        # representations are algebraically equivalent, but shrinking the
+        # reference lets a later, much smaller observation regain numerical
+        # resolution after old extreme values have faded away.
+        self.feature_scale *= root_factor
+
+        magnitude = np.abs(vector)
+        larger = magnitude > self.feature_scale
+        if np.any(larger):
+            old_scale = self.feature_scale[larger]
+            new_scale = magnitude[larger]
+            ratio = np.zeros_like(old_scale)
+            nonzero = new_scale > 0.0
+            ratio[nonzero] = old_scale[nonzero] / new_scale[nonzero]
+            self.scaled_sum_sq[larger] *= ratio * ratio
+            self.feature_scale[larger] = new_scale
+
+        scaled = np.zeros_like(vector)
+        usable = self.feature_scale > 0.0
+        scaled[usable] = vector[usable] / self.feature_scale[usable]
+        self.weight += 1.0
+        self.scaled_sum_sq += scaled * scaled
+        self.last_timestamp = numeric_timestamp
+        self.n_updates += 1
+
+    def diagnostics(self) -> Dict[str, Any]:
+        return {
+            "kind": "rms",
+            "decay_rate": float(self.decay_rate),
+            "scale_floor": float(self.scale_floor),
+            "clip_value": self.clip_value,
+            "weight": float(self.weight),
+            "last_timestamp": self.last_timestamp,
+            "n_updates": int(self.n_updates),
+        }
+
+
+class OnlineSparseRMSScaler(OnlineRMSScaler):
+    """RMS scaling with sparse canonicalization for binary coordinates.
+
+    A binary attribute can encode its common/absent category as either zero or
+    one.  Ordinary no-centering scaling is sparse-safe only in the first case.
+    This scaler freezes each coordinate's first observed binary category as a
+    stable zero reference before applying an RMS scale to later mismatches.
+    Thus conventional sparse zeros remain zero, while inverted encodings such
+    as ``YES=0, NO=1`` are made sparse instead of producing a dense wall of
+    ones.  Freezing the reference avoids changing the meaning of already
+    learned coefficients when a running category frequency crosses 50%.
+
+    Features stop using modal canonicalization as soon as a non-binary value
+    is observed; their raw RMS history has been maintained in parallel, so the
+    fallback is immediate and does not require a reset.
+    """
+
+    def __init__(self, n_features: Optional[int] = None,
+                 decay_rate: float = 0.0,
+                 scale_floor: float = 0.01,
+                 clip_value: Optional[float] = 10.0) -> None:
+        super().__init__(
+            n_features=n_features,
+            decay_rate=decay_rate,
+            scale_floor=scale_floor,
+            clip_value=clip_value,
+        )
+        self.binary_seen = None  # type: Optional[np.ndarray]
+        self.binary_reference = None  # type: Optional[np.ndarray]
+        self.binary_mismatch_mass = None  # type: Optional[np.ndarray]
+
+    def _ensure_dimension(self, x: np.ndarray) -> None:
+        super()._ensure_dimension(x)
+        if self.binary_seen is None:
+            current_is_binary = (x == 0.0) | (x == 1.0)
+            self.binary_seen = current_is_binary.copy()
+            self.binary_reference = np.where(
+                current_is_binary, x, 0.0
+            ).astype(np.float64)
+            self.binary_mismatch_mass = np.zeros(
+                self.n_features, dtype=np.float64
+            )
+
+    def transform(self, x: Sequence[float]) -> np.ndarray:
+        vector = _as_feature_vector(x, self.n_features)
+        transformed = super().transform(vector)
+        binary_seen = getattr(self, "binary_seen", None)
+        reference = getattr(self, "binary_reference", None)
+        mismatch_mass = getattr(self, "binary_mismatch_mass", None)
+        if (self.weight <= 0.0 or binary_seen is None or
+                reference is None or mismatch_mass is None):
+            return transformed
+
+        # A newly non-binary value uses the raw RMS path immediately.  The
+        # permanent state transition is materialized only in update(), keeping
+        # prediction read-only.
+        current_is_binary = (vector == 0.0) | (vector == 1.0)
+        modal = binary_seen & current_is_binary
+        if not np.any(modal):
+            return transformed
+
+        mismatch_probability = np.clip(
+            mismatch_mass[modal] / self.weight, 0.0, 1.0
+        )
+        modal_rms = np.sqrt(mismatch_probability)
+        modal_scale = np.maximum(modal_rms, self.scale_floor)
+        transformed[modal] = _safe_scaled_divide(
+            vector[modal] - reference[modal],
+            modal_scale,
+            self.clip_value,
+        )
+        return transformed
+
+    def update(self, x: Sequence[float], timestamp: int) -> None:
+        vector = _as_feature_vector(x, self.n_features)
+        self._ensure_dimension(vector)
+        numeric_timestamp = _strict_integer(timestamp, "timestamp")
+        factor = self._decay_factor(numeric_timestamp)
+        self.binary_mismatch_mass *= factor
+        current_is_binary = (vector == 0.0) | (vector == 1.0)
+        self.binary_seen &= current_is_binary
+        mismatch = self.binary_seen & (vector != self.binary_reference)
+        self.binary_mismatch_mass += mismatch.astype(np.float64)
+        super().update(vector, numeric_timestamp)
+
+    def diagnostics(self) -> Dict[str, Any]:
+        diagnostic = super().diagnostics()
+        diagnostic["kind"] = "sparse_rms"
+        binary_seen = getattr(self, "binary_seen", None)
+        reference = getattr(self, "binary_reference", None)
+        if binary_seen is None:
+            binary_count = 0
+            inverted_count = 0
+        else:
+            binary_count = int(np.count_nonzero(binary_seen))
+            inverted_count = (
+                0 if reference is None
+                else int(np.count_nonzero(
+                    binary_seen & (reference == 1.0)
+                ))
+            )
+        diagnostic.update({
+            "binary_feature_count": binary_count,
+            "inverted_binary_feature_count": inverted_count,
+        })
+        return diagnostic
 
 
 @dataclass
@@ -972,12 +1240,40 @@ class OnlineBinaryRelevance:
                  model_factory: Optional[Callable[[int], Any]] = None,
                  drift_response: Optional[Callable[[int, Any], None]] = None,
                  drift_learning_rate_boost: float = 2.0,
-                 drift_adaptation_updates: int = 20) -> None:
+                 drift_adaptation_updates: int = 20,
+                 preprocessing: str = "none",
+                 scaler_decay: float = 0.0,
+                 scaler_clip: Optional[float] = 10.0,
+                 scaler_floor: float = 0.01) -> None:
         n_labels = _strict_integer(n_labels, "n_labels")
         if n_labels < 1:
             raise ValueError("n_labels must be positive")
+        if preprocessing not in {"none", "rms", "sparse_rms"}:
+            raise ValueError(
+                "preprocessing must be 'none', 'rms', or 'sparse_rms'"
+            )
         self.n_labels = int(n_labels)
-        self.n_features = None if n_features is None else int(n_features)
+        self.n_features = (
+            None if n_features is None
+            else _strict_integer(n_features, "n_features")
+        )
+        if self.n_features is not None and self.n_features < 0:
+            raise ValueError("n_features must be non-negative or None")
+        self.preprocessing = str(preprocessing)
+        scaler_class = (
+            OnlineSparseRMSScaler
+            if self.preprocessing == "sparse_rms"
+            else OnlineRMSScaler
+        )
+        self.feature_scaler = (
+            scaler_class(
+                n_features=self.n_features,
+                decay_rate=scaler_decay,
+                scale_floor=scaler_floor,
+                clip_value=scaler_clip,
+            )
+            if self.preprocessing != "none" else None
+        )
         if model_factory is None:
             def factory(_label: int) -> OnlineLogisticRegression:
                 return OnlineLogisticRegression(
@@ -1019,10 +1315,21 @@ class OnlineBinaryRelevance:
             raise ValueError("model returned a non-finite probability")
         return float(np.clip(probability, 0.0, 1.0))
 
+    def transform_features(self, x: Sequence[float]) -> np.ndarray:
+        """Return the read-only stage-2 feature representation."""
+        vector = _as_feature_vector(x, self.n_features)
+        preprocessing = getattr(self, "preprocessing", "none")
+        if preprocessing == "none":
+            return vector.copy()
+        scaler = getattr(self, "feature_scaler", None)
+        if scaler is None:
+            raise RuntimeError("stage-2 RMS preprocessing has no scaler")
+        return scaler.transform(vector)
+
     def predict_proba(self, x: Sequence[float],
                       labels: Optional[Iterable[int]] = None) -> np.ndarray:
         """Score all labels, or only ``labels`` (others are returned as zero)."""
-        vector = _as_feature_vector(x, self.n_features)
+        vector = self.transform_features(x)
         if labels is None:
             selected = tuple(range(self.n_labels))
         else:
@@ -1058,9 +1365,10 @@ class OnlineBinaryRelevance:
     def train(self, x: Sequence[float], y: Iterable[int],
               partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
         normalized = normalize_partition(partition, self.n_labels)
-        vector = _as_feature_vector(x, self.n_features)
+        raw = _as_feature_vector(x, self.n_features)
         if self.n_features is None:
-            self.n_features = int(vector.size)
+            self.n_features = int(raw.size)
+        vector = self.transform_features(raw)
         positives = positive_label_mask(y, self.n_labels)
         active_clusters = []
         updated_labels = []
@@ -1075,7 +1383,11 @@ class OnlineBinaryRelevance:
             for label in cluster:
                 self.models[label].partial_fit(vector, int(positives[label]))
                 updated_labels.append(label)
-        self.n_training_samples += 1
+        next_timestamp = self.n_training_samples + 1
+        scaler = getattr(self, "feature_scaler", None)
+        if scaler is not None:
+            scaler.update(raw, next_timestamp)
+        self.n_training_samples = next_timestamp
         self.total_model_updates += len(updated_labels)
         return {
             "active_clusters": tuple(active_clusters),
@@ -1157,6 +1469,12 @@ class OnlineBinaryRelevance:
             "per_label_positive_counts": positive_counts,
             "migration_counts": self.migration_counts.copy(),
             "migration_hook_errors": tuple(self.migration_hook_errors),
+            "preprocessing": getattr(self, "preprocessing", "none"),
+            "feature_scaler": (
+                None
+                if getattr(self, "feature_scaler", None) is None
+                else self.feature_scaler.diagnostics()
+            ),
         }
 
 
@@ -1213,12 +1531,17 @@ class TwoStageLabelClusterModel:
             stage1: Optional[Stage1MicroClusterPredictor] = None,
             stage2: Optional[OnlineBinaryRelevance] = None,
             stage1_kwargs: Optional[Dict[str, Any]] = None,
-            stage2_kwargs: Optional[Dict[str, Any]] = None) -> None:
+            stage2_kwargs: Optional[Dict[str, Any]] = None,
+            stage2_input_source: Optional[str] = None) -> None:
         n_labels = _strict_integer(n_labels, "n_labels")
         if n_labels < 1:
             raise ValueError("n_labels must be positive")
         if not 0.0 <= gamma <= 1.0:
             raise ValueError("gamma must lie in [0, 1]")
+        if stage2_input_source not in {None, "raw", "stage1"}:
+            raise ValueError(
+                "stage2_input_source must be 'raw', 'stage1', or None"
+            )
         self.n_labels = int(n_labels)
         self.n_features = None if n_features is None else int(n_features)
         normalized = (None if partition is None else
@@ -1241,6 +1564,18 @@ class TwoStageLabelClusterModel:
             stage2 = OnlineBinaryRelevance(
                 self.n_labels, n_features=self.n_features, **kwargs2
             )
+        if stage2_input_source is None:
+            # Preserve the original low-level behavior for an unprocessed BR,
+            # while making the safe composition automatic when RMS
+            # preprocessing is requested directly through stage2_kwargs or an
+            # injected stage-2 component.
+            stage2_input_source = (
+                "raw"
+                if getattr(stage2, "preprocessing", "none") in {
+                    "rms", "sparse_rms"
+                }
+                else "stage1"
+            )
         if stage1.n_labels != self.n_labels or stage2.n_labels != self.n_labels:
             raise ValueError("stage components must use the same n_labels")
         self.stage1 = stage1
@@ -1248,6 +1583,7 @@ class TwoStageLabelClusterModel:
         self.partition = normalized
         self.gamma = float(gamma)
         self.hard_gate = bool(hard_gate)
+        self.stage2_input_source = str(stage2_input_source)
         self.gate_tracker = GateWidthTracker(
             threshold=gate_threshold,
             r_margin=r_margin,
@@ -1279,7 +1615,8 @@ class TwoStageLabelClusterModel:
               partition: Sequence[Sequence[int]]) -> TwoStagePrediction:
         """Return full score details without updating or lazily decaying state."""
         normalized = self._read_partition(partition)
-        transformed = self.stage1.transform_features(x)
+        raw = _as_feature_vector(x, self.n_features)
+        transformed = self.stage1.transform_features(raw)
         stage1_scores = self.stage1.predict_scores_transformed(
             transformed, normalized
         )
@@ -1295,8 +1632,13 @@ class TwoStageLabelClusterModel:
                 cardinality_bound=gate.cardinality_bound,
                 effective_sample_size=gate.effective_sample_size,
             )
+        stage2_features = (
+            transformed
+            if getattr(self, "stage2_input_source", "stage1") == "stage1"
+            else raw
+        )
         probabilities = self.stage2.score_gated(
-            transformed, normalized, gate.gated_clusters
+            stage2_features, normalized, gate.gated_clusters
         )
         combined = combine_two_stage_scores(
             stage1_scores,
@@ -1349,7 +1691,12 @@ class TwoStageLabelClusterModel:
         """Train micro-clusters, conditional BR, and gate width in stream order."""
         normalized = self._train_partition(partition)
         transformed = self.stage1.train(x, y, normalized)
-        stage2_update = self.stage2.train(transformed, y, normalized)
+        stage2_features = (
+            transformed
+            if getattr(self, "stage2_input_source", "stage1") == "stage1"
+            else x
+        )
+        stage2_update = self.stage2.train(stage2_features, y, normalized)
         active_count = len(stage2_update["active_clusters"])
         r_value = self.gate_tracker.update(
             active_count, len(normalized), self.stage1.n_samples
@@ -1476,6 +1823,9 @@ class TwoStageLabelClusterModel:
             "partition": self.partition,
             "gamma": self.gamma,
             "hard_gate": self.hard_gate,
+            "stage2_input_source": getattr(
+                self, "stage2_input_source", "stage1"
+            ),
             "stage1": self.stage1.diagnostics(),
             "stage2": self.stage2.diagnostics(),
             "gate": ({} if n_clusters == 0 else
@@ -1491,6 +1841,8 @@ __all__ = [
     "OnlineBinaryRelevance",
     "OnlineFeatureStandardizer",
     "OnlineLogisticRegression",
+    "OnlineRMSScaler",
+    "OnlineSparseRMSScaler",
     "Stage1MicroClusterPredictor",
     "TwoStageLabelClusterModel",
     "TwoStagePrediction",

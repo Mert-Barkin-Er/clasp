@@ -198,8 +198,20 @@ def experiment_variant(config):
         partition = "triggers-disabled"
     gate = "hard" if config.hard_gate else "soft"
     decision = config.decision_mode.replace("_", "-")
-    return "%s_%s_gamma-%g_%s" % (
-        partition, gate, config.stage_coupling_gamma, decision
+    stage2_mode = config.stage2_preprocessing
+    if stage2_mode in {"sparse_rms", "rms"}:
+        clip = (
+            "none" if config.stage2_scaler_clip is None
+            else "%g" % config.stage2_scaler_clip
+        )
+        stage2_mode = "%s-d%g-floor%g-clip%s" % (
+            stage2_mode.replace("_", "-"),
+            config.stage2_scaler_decay,
+            config.stage2_scaler_floor,
+            clip,
+        )
+    return "%s_%s_gamma-%g_%s_stage2-%s" % (
+        partition, gate, config.stage_coupling_gamma, decision, stage2_mode
     )
 
 
@@ -329,6 +341,10 @@ def run_experiment_realdata(
             "final_gamma": model.config.stage_coupling_gamma,
             "feature_decay": model.config.feature_decay,
             "feature_scaler_decay": model.config.feature_scaler_decay,
+            "stage2_preprocessing": model.config.stage2_preprocessing,
+            "stage2_scaler_decay": model.config.stage2_scaler_decay,
+            "stage2_scaler_clip": model.config.stage2_scaler_clip,
+            "stage2_scaler_floor": model.config.stage2_scaler_floor,
             "hard_gate": model.config.hard_gate,
             "decision_mode": model.config.decision_mode,
             "final_top_h": diagnostics["decision"]["top_h"]["h"],
@@ -386,6 +402,19 @@ def parse_args(argv=None):
             "micro-cluster decay (default: cumulative)."
         ),
     )
+    parser.add_argument(
+        "--stage2-preprocessing",
+        choices=("sparse-rms", "rms", "none", "shared"),
+        default="sparse-rms",
+        help=(
+            "Stage-2 feature input: modal sparse-safe RMS scaling "
+            "(default), plain RMS, raw features, or legacy shared "
+            "stage-1 coordinates."
+        ),
+    )
+    parser.add_argument("--stage2-scaler-decay", type=float, default=0.0)
+    parser.add_argument("--stage2-scaler-floor", type=float, default=0.01)
+    parser.add_argument("--stage2-scaler-clip", type=float, default=10.0)
     parser.add_argument("--gate", choices=("hard", "soft"), default="hard")
     parser.add_argument(
         "--decision", choices=("threshold", "top-h"),
@@ -449,6 +478,10 @@ def main(argv=None):
 
     config = TwoStageConfig(
         feature_scaler_decay=args.feature_scaler_decay,
+        stage2_preprocessing=args.stage2_preprocessing.replace("-", "_"),
+        stage2_scaler_decay=args.stage2_scaler_decay,
+        stage2_scaler_floor=args.stage2_scaler_floor,
+        stage2_scaler_clip=args.stage2_scaler_clip,
         stage_coupling_gamma=args.gamma,
         hard_gate=args.gate == "hard",
         decision_mode=args.decision.replace("-", "_"),

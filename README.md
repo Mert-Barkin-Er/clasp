@@ -31,11 +31,24 @@ statistics are cumulative by default (`feature_scaler_decay=0.0`) and do not
 inherit the fast micro-cluster fading rate. The ARFF runners detect fully
 binary feature schemas automatically and retain the
 paper's fixed radius of `0.495`; `--feature-mode` can override that decision.
+Stage 2 receives raw features through its own cumulative sparse RMS scaler.
+It freezes the first observed category of each binary coordinate as a stable
+zero reference, so both ordinary `0=absent` data and inverted encodings such
+as `NO=1` remain sparse without later coordinate flips. Non-binary coordinates
+use uncentered RMS scaling, and all outputs are clipped before online logistic
+updates. Use `--stage2-preprocessing rms` for
+plain uncentered RMS, `none` for raw features, or `shared` for the legacy
+stage-1 coordinate path. The scaler is global to stage 2: it updates exactly
+once after each stream row, independently of how many gated label learners
+update. Custom stage-2 learners therefore receive preprocessed one-dimensional
+NumPy vectors; choose `none` when a custom learner already performs scaling.
 
 The default configuration follows the design specification:
 
 - feature micro-cluster decay `0.25`, independent cumulative feature scaling,
   three nearest mature clusters, mature weight `3`;
+- independent modal sparse-RMS stage-2 scaling with zero decay, RMS floor
+  `0.01`, and clip `10`;
 - co-occurrence/trigger decay `0.001`, Hoeffding confidence `0.05`;
 - global and per-cluster effective-sample floors of `200` and `50`;
 - maximum label-cluster size `12`, gate floor `0.05`, gate margin `1`;
@@ -91,6 +104,11 @@ python main_realdata.py --disable-cohesion-trigger
 
 # soft gating and a gamma sweep point
 python main_realdata.py --gate soft --gamma 0.5
+
+# stage-2 preprocessing ablations
+python main_realdata.py --stage2-preprocessing rms
+python main_realdata.py --stage2-preprocessing none
+python main_realdata.py --stage2-preprocessing shared
 
 # adaptive label-cardinality top-h decision fallback
 python main_realdata.py --decision top-h

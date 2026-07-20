@@ -104,6 +104,14 @@ class TwoStageFacadeTests(unittest.TestCase):
             TwoStageMLDynED(2, feature_scaler_decay=np.nan)
         with self.assertRaises(ValueError):
             TwoStageMLDynED(2, feature_scaler_decay=-0.1)
+        with self.assertRaises(ValueError):
+            TwoStageMLDynED(2, stage2_scaler_decay=np.inf)
+        with self.assertRaises(ValueError):
+            TwoStageMLDynED(2, stage2_scaler_clip=0.0)
+        with self.assertRaises(ValueError):
+            TwoStageMLDynED(2, stage2_scaler_floor=0.0)
+        with self.assertRaises(ValueError):
+            TwoStageMLDynED(2, stage2_preprocessing="invalid")
 
     def test_feature_scaler_decay_is_wired_independently(self):
         model = TwoStageMLDynED(
@@ -118,9 +126,23 @@ class TwoStageFacadeTests(unittest.TestCase):
         self.assertEqual(model.model.stage1.standardizer.decay_rate, 0.001)
         self.assertEqual(model.config_dict()["feature_scaler_decay"], 0.001)
         self.assertEqual(
-            list(TwoStageConfig.__dataclass_fields__)[-1],
-            "feature_scaler_decay",
+            list(TwoStageConfig.__dataclass_fields__)[-5:],
+            [
+                "feature_scaler_decay",
+                "stage2_preprocessing",
+                "stage2_scaler_decay",
+                "stage2_scaler_clip",
+                "stage2_scaler_floor",
+            ],
         )
+
+    def test_stage2_uses_independent_sparse_safe_preprocessing_by_default(self):
+        model = TwoStageMLDynED(2, config=small_config())
+        self.assertEqual(model.config.stage2_preprocessing, "sparse_rms")
+        self.assertEqual(model.model.stage2_input_source, "raw")
+        self.assertEqual(model.model.stage2.preprocessing, "sparse_rms")
+        self.assertEqual(model.model.stage2.feature_scaler.decay_rate, 0.0)
+        self.assertEqual(model.model.stage2.feature_scaler.scale_floor, 0.01)
 
     def test_numeric_radius_calibration_restarts_provisional_clusters(self):
         stage1 = Stage1MicroClusterPredictor(
@@ -271,8 +293,7 @@ class TwoStageFacadeTests(unittest.TestCase):
 
         x = np.array([0.25, 0.75])
         trace = model.predict_detailed(x)
-        transformed = model.model.stage1.transform_features(x)
-        flat_scores = model.model.stage2.predict_proba(transformed)
+        flat_scores = model.model.stage2.predict_proba(x)
         np.testing.assert_array_equal(trace.stage1_scores, [1.0])
         np.testing.assert_array_equal(trace.combined_scores, flat_scores)
 
@@ -305,6 +326,10 @@ class TwoStageFacadeTests(unittest.TestCase):
                 feature_decay=0.25,
                 feature_scaler_decay=0.001,
                 standardize_features=True,
+                stage2_preprocessing="sparse_rms",
+                stage2_scaler_decay=0.002,
+                stage2_scaler_clip=5.0,
+                stage2_scaler_floor=0.02,
             ),
         )
         model.learn_one([0.0, 1.0], [1, 0, 0])
@@ -314,6 +339,49 @@ class TwoStageFacadeTests(unittest.TestCase):
             restored.model.stage1.standardizer.decay_rate,
             0.001,
         )
+        self.assertEqual(restored.config.stage2_scaler_decay, 0.002)
+        self.assertEqual(restored.config.stage2_scaler_clip, 5.0)
+        self.assertEqual(restored.config.stage2_scaler_floor, 0.02)
+        self.assertEqual(restored.model.stage2.preprocessing, "sparse_rms")
+        self.assertEqual(
+            restored.model.stage2.feature_scaler.decay_rate, 0.002
+        )
+        self.assertEqual(
+            restored.model.stage2.feature_scaler.scale_floor, 0.02
+        )
+        np.testing.assert_array_equal(
+            restored.model.stage2.feature_scaler.feature_scale,
+            model.model.stage2.feature_scaler.feature_scale,
+        )
+        np.testing.assert_array_equal(
+            restored.model.stage2.feature_scaler.scaled_sum_sq,
+            model.model.stage2.feature_scaler.scaled_sum_sq,
+        )
+        np.testing.assert_array_equal(
+            restored.model.stage2.feature_scaler.binary_seen,
+            model.model.stage2.feature_scaler.binary_seen,
+        )
+        np.testing.assert_array_equal(
+            restored.model.stage2.feature_scaler.binary_reference,
+            model.model.stage2.feature_scaler.binary_reference,
+        )
+        np.testing.assert_array_equal(
+            restored.model.stage2.feature_scaler.binary_mismatch_mass,
+            model.model.stage2.feature_scaler.binary_mismatch_mass,
+        )
+        for x, y in (
+            ([0.2, 0.8], [0, 1, 0]),
+            ([0.9, 0.1], [0, 0, 1]),
+        ):
+            np.testing.assert_array_equal(
+                restored.predict_scores(x), model.predict_scores(x)
+            )
+            restored.learn_one(x, y)
+            model.learn_one(x, y)
+        np.testing.assert_array_equal(
+            restored.predict_scores([0.4, 0.6]),
+            model.predict_scores([0.4, 0.6]),
+        )
 
     def test_legacy_checkpoint_preserves_coupled_scaler_state(self):
         model = TwoStageMLDynED(
@@ -322,17 +390,32 @@ class TwoStageFacadeTests(unittest.TestCase):
                 feature_decay=0.25,
                 feature_scaler_decay=0.25,
                 standardize_features=True,
+                stage2_preprocessing="shared",
             ),
         )
         model.learn_one([0.0, 1.0], [1, 0, 0])
-        object.__delattr__(model.config, "feature_scaler_decay")
-        self.assertNotIn("feature_scaler_decay", vars(model.config))
+        for field in (
+            "feature_scaler_decay",
+            "stage2_preprocessing",
+            "stage2_scaler_decay",
+            "stage2_scaler_clip",
+            "stage2_scaler_floor",
+        ):
+            object.__delattr__(model.config, field)
+            self.assertNotIn(field, vars(model.config))
+        del model.model.stage2_input_source
+        del model.model.stage2.preprocessing
+        del model.model.stage2.feature_scaler
         payload = pickle.dumps(model, protocol=pickle.HIGHEST_PROTOCOL)
         legacy = pickle.loads(payload)
         restored = TwoStageMLDynED.loads(payload)
 
         self.assertEqual(restored.config.feature_scaler_decay, 0.25)
+        self.assertEqual(restored.config.stage2_preprocessing, "shared")
         self.assertIn("feature_scaler_decay", vars(restored.config))
+        self.assertEqual(restored.model.stage2_input_source, "stage1")
+        self.assertEqual(restored.model.stage2.preprocessing, "none")
+        self.assertIsNone(restored.model.stage2.feature_scaler)
         self.assertEqual(
             restored.model.stage1.standardizer.decay_rate,
             0.25,

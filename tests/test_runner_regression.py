@@ -22,8 +22,27 @@ from main_realdata import (
 
 class RealDataRunnerRegressionTests(unittest.TestCase):
     def test_cli_exposes_independent_scaler_decay(self):
-        args = parse_args(["--feature-scaler-decay", "0.001"])
+        args = parse_args([
+            "--feature-scaler-decay", "0.001",
+            "--stage2-preprocessing", "shared",
+            "--stage2-scaler-decay", "0.002",
+            "--stage2-scaler-floor", "0.02",
+            "--stage2-scaler-clip", "7.5",
+        ])
         self.assertEqual(args.feature_scaler_decay, 0.001)
+        self.assertEqual(args.stage2_preprocessing, "shared")
+        self.assertEqual(args.stage2_scaler_decay, 0.002)
+        self.assertEqual(args.stage2_scaler_floor, 0.02)
+        self.assertEqual(args.stage2_scaler_clip, 7.5)
+
+        for preprocessing in ("sparse-rms", "rms", "none", "shared"):
+            with self.subTest(preprocessing=preprocessing):
+                parsed = parse_args([
+                    "--stage2-preprocessing", preprocessing,
+                ])
+                self.assertEqual(
+                    parsed.stage2_preprocessing, preprocessing
+                )
 
     def _arff_file(self):
         handle = tempfile.NamedTemporaryFile(
@@ -77,6 +96,10 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
             cluster_method="greedy_modularity",
             threshold_min_samples=2,
             threshold_update_frequency=2,
+            stage2_preprocessing="sparse_rms",
+            stage2_scaler_decay=0.002,
+            stage2_scaler_clip=7.5,
+            stage2_scaler_floor=0.02,
             random_state=3,
         )
         result = run_experiment_realdata(
@@ -95,6 +118,10 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(result["feature_mode"], "numeric")
         self.assertEqual(result["feature_decay"], 0.0)
         self.assertEqual(result["feature_scaler_decay"], 0.0)
+        self.assertEqual(result["stage2_preprocessing"], "sparse_rms")
+        self.assertEqual(result["stage2_scaler_decay"], 0.002)
+        self.assertEqual(result["stage2_scaler_clip"], 7.5)
+        self.assertEqual(result["stage2_scaler_floor"], 0.02)
         self.assertIn("partition_change_count", result)
         self.assertIn("scoring_fraction_of_flat", result)
         self.assertEqual(result["injected_drift_sample"], 2)
@@ -138,12 +165,20 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
                 global_min_effective_samples=2.0,
                 cohesion_min_effective_samples=2.0,
                 cluster_method="greedy_modularity",
+                stage2_preprocessing="sparse_rms",
+                stage2_scaler_decay=0.003,
+                stage2_scaler_clip=6.5,
+                stage2_scaler_floor=0.03,
                 random_state=3,
             ),
         )
         self.assertEqual(result["protocol"], "warmup_then_prequential")
         self.assertEqual(result["batch_train_samples"], 2)
         self.assertEqual(result["preq_eval_samples"], 2)
+        self.assertEqual(result["stage2_preprocessing"], "sparse_rms")
+        self.assertEqual(result["stage2_scaler_decay"], 0.003)
+        self.assertEqual(result["stage2_scaler_clip"], 6.5)
+        self.assertEqual(result["stage2_scaler_floor"], 0.03)
 
     def test_comparison_prefers_explicit_model_identity(self):
         class Frame:
@@ -171,6 +206,16 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertTrue(experiment_variant(TwoStageConfig(
             enable_global_trigger=False, enable_cohesion_trigger=False
         )).startswith("triggers-disabled_"))
+        variants = {
+            experiment_variant(TwoStageConfig(stage2_preprocessing=mode))
+            for mode in ("sparse_rms", "rms", "none", "shared")
+        }
+        self.assertEqual(len(variants), 4)
+        self.assertIn(
+            "stage2-sparse-rms-d0-floor0.01-clip10", experiment_variant(
+            TwoStageConfig()
+            )
+        )
 
     def test_friedman_nemenyi_reports_significant_rank_separation(self):
         import pandas as pd

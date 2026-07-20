@@ -74,13 +74,20 @@ class TwoStageConfig:
 
     random_state: int = 0
     event_history_size: int = 100
-    # Appended for positional compatibility with the original dataclass API.
+    # New fields stay appended for positional compatibility with the original
+    # dataclass API.
     feature_scaler_decay: float = 0.0
+    stage2_preprocessing: str = "sparse_rms"
+    stage2_scaler_decay: float = 0.0
+    stage2_scaler_clip: object = 10.0
+    stage2_scaler_floor: float = 0.01
 
     def validate(self):
         finite_values = {
             "feature_decay": self.feature_decay,
             "feature_scaler_decay": self.feature_scaler_decay,
+            "stage2_scaler_decay": self.stage2_scaler_decay,
+            "stage2_scaler_floor": self.stage2_scaler_floor,
             "mature_microcluster_weight": self.mature_microcluster_weight,
             "radius_quantile": self.radius_quantile,
             "microcluster_prune_weight": self.microcluster_prune_weight,
@@ -103,6 +110,8 @@ class TwoStageConfig:
             finite_values["microcluster_radius"] = self.microcluster_radius
         if self.nursery_min_label_mass is not None:
             finite_values["nursery_min_label_mass"] = self.nursery_min_label_mass
+        if self.stage2_scaler_clip is not None:
+            finite_values["stage2_scaler_clip"] = self.stage2_scaler_clip
         try:
             invalid = [
                 name for name, value in finite_values.items()
@@ -155,6 +164,7 @@ class TwoStageConfig:
                 raise ValueError("%s must be a positive integer or None." % name)
         if (self.feature_decay < 0.0 or
                 self.feature_scaler_decay < 0.0 or
+                self.stage2_scaler_decay < 0.0 or
                 self.cooccurrence_decay < 0.0):
             raise ValueError("Decay rates must be non-negative.")
         if self.stage1_neighbors < 1:
@@ -193,6 +203,17 @@ class TwoStageConfig:
             )
         if self.decision_mode not in {"threshold", "top_h"}:
             raise ValueError("decision_mode must be 'threshold' or 'top_h'.")
+        if self.stage2_preprocessing not in {
+                "sparse_rms", "rms", "none", "shared"}:
+            raise ValueError(
+                "stage2_preprocessing must be 'sparse_rms', 'rms', "
+                "'none', or 'shared'."
+            )
+        if (self.stage2_scaler_clip is not None and
+                self.stage2_scaler_clip <= 0.0):
+            raise ValueError("stage2_scaler_clip must be positive or None.")
+        if self.stage2_scaler_floor <= 0.0:
+            raise ValueError("stage2_scaler_floor must be positive.")
         return self
 
 
@@ -330,6 +351,14 @@ class TwoStageMLDynED:
             drift_adaptation_updates=(
                 self.config.migration_adaptation_updates
             ),
+            preprocessing=(
+                "none"
+                if self.config.stage2_preprocessing == "shared"
+                else self.config.stage2_preprocessing
+            ),
+            scaler_decay=self.config.stage2_scaler_decay,
+            scaler_clip=self.config.stage2_scaler_clip,
+            scaler_floor=self.config.stage2_scaler_floor,
         )
         self.model = TwoStageLabelClusterModel(
             n_labels=self.n_labels,
@@ -342,6 +371,11 @@ class TwoStageMLDynED:
             hard_gate=self.config.hard_gate,
             stage1=stage1,
             stage2=stage2,
+            stage2_input_source=(
+                "stage1"
+                if self.config.stage2_preprocessing == "shared"
+                else "raw"
+            ),
         )
 
         self.threshold_optimizer = ScoreThresholdOptimizer(
@@ -756,16 +790,51 @@ class TwoStageMLDynED:
         model = pickle.loads(payload)
         if not isinstance(model, cls):
             raise TypeError("Serialized payload is not a TwoStageMLDynED model.")
-        if "feature_scaler_decay" not in vars(model.config):
+        config_state = vars(model.config)
+        config_updates = {}
+        if "feature_scaler_decay" not in config_state:
             # Legacy checkpoints coupled scaling to feature decay. Preserve
             # their operational state and make the restored config truthful.
-            legacy_scaler_decay = float(
+            config_updates["feature_scaler_decay"] = float(
                 model.model.stage1.standardizer.decay_rate
             )
+        stage2 = model.model.stage2
+        runtime_scaler = getattr(stage2, "feature_scaler", None)
+        if "stage2_preprocessing" not in config_state:
+            source = getattr(model.model, "stage2_input_source", "stage1")
+            runtime_preprocessing = getattr(stage2, "preprocessing", "none")
+            config_updates["stage2_preprocessing"] = (
+                "shared" if source == "stage1" else runtime_preprocessing
+            )
+        if "stage2_scaler_decay" not in config_state:
+            config_updates["stage2_scaler_decay"] = (
+                0.0 if runtime_scaler is None
+                else float(runtime_scaler.decay_rate)
+            )
+        if "stage2_scaler_clip" not in config_state:
+            config_updates["stage2_scaler_clip"] = (
+                10.0 if runtime_scaler is None
+                else runtime_scaler.clip_value
+            )
+        if "stage2_scaler_floor" not in config_state:
+            config_updates["stage2_scaler_floor"] = (
+                0.01 if runtime_scaler is None
+                else float(runtime_scaler.scale_floor)
+            )
+        if config_updates:
             model.config = replace(
                 model.config,
-                feature_scaler_decay=legacy_scaler_decay,
+                **config_updates
             )
+        # Materialize fields absent from pre-preprocessing checkpoints.  The
+        # runtime fallbacks above make inspection safe, but explicit state
+        # keeps subsequently saved checkpoints self-describing.
+        if not hasattr(model.model, "stage2_input_source"):
+            model.model.stage2_input_source = "stage1"
+        if not hasattr(stage2, "preprocessing"):
+            stage2.preprocessing = "none"
+        if not hasattr(stage2, "feature_scaler"):
+            stage2.feature_scaler = None
         if stage2_drift_response is not None:
             model.model.stage2.drift_response = stage2_drift_response
             model.serialization_callback_omitted = False
