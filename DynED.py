@@ -24,6 +24,8 @@ from dyned_similarity import SimilarityMixin
 from dyned_selection import SelectionMixin
 from dyned_prediction import PredictionMixin
 from dyned_thresholds import ThresholdMixin
+from dyned_decision import AdaptiveTopH
+from dyned_hierarchy import PredictionTrace, TwoStageConfig, TwoStageMLDynED
 
 warnings.filterwarnings("ignore", category=ConvergenceWarning)
 warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
@@ -95,6 +97,8 @@ class MLDynED(ComponentAdapterMixin, MetricsMixin, PoolMixin, SimilarityMixin,
         self.label_thresholds = [0.5] * n_labels
         self.threshold_update_freq = max(500, window_size * 2)  # Update thresholds less frequently
         self._sample_counter = 0
+        self.last_prediction_scores = np.zeros(n_labels, dtype=np.float64)
+        self.drift_count = 0
 
         self.label_positive_counts = np.zeros(n_labels, dtype=np.float64)
         self.label_observation_count = 0
@@ -183,6 +187,7 @@ class MLDynED(ComponentAdapterMixin, MetricsMixin, PoolMixin, SimilarityMixin,
 
         drift_detected = self.adwin.drift_detected
         if drift_detected:
+            self.drift_count += 1
             if len(self.data_window) >= 50:
                 X_window = [item[0] for item in self.data_window]
                 Y_window = [item[1] for item in self.data_window]

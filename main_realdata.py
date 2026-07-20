@@ -1,14 +1,16 @@
 import csv
 import io
 import re
+import argparse
 import numpy as np
 import pandas as pd
+from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import precision_score, recall_score, f1_score
-from sklearn.model_selection import train_test_split
-from DynED import MLDynED
+from DynED import MLDynED, TwoStageConfig, TwoStageMLDynED
+from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
+from dyned_evaluation import PrequentialMultilabelMetrics
+from dyned_experiment_diagnostics import compact_model_diagnostics
 import os
 from datetime import datetime
 from tqdm import tqdm
@@ -20,13 +22,38 @@ except ModuleNotFoundError:
     liac_arff = None
 
 
-PARALLEL_DATASET_WORKERS = min(4, os.cpu_count() or 1)
+PARALLEL_DATASET_WORKERS = max(1, min(
+    int(os.getenv("MLDYNED_DATASET_WORKERS", "1")),
+    os.cpu_count() or 1,
+))
 
 
 def safe_divide(numer, denom):
     numer = np.asarray(numer, dtype=float)
     denom = np.asarray(denom, dtype=float)
     return np.divide(numer, denom, out=np.zeros_like(numer, dtype=float), where=denom != 0)
+
+
+def resolve_feature_mode(config, schema, feature_mode="auto"):
+    """Resolve binary radius handling from ARFF metadata or an override."""
+    if feature_mode not in {"auto", "binary", "numeric"}:
+        raise ValueError(
+            "feature_mode must be 'auto', 'binary', or 'numeric'."
+        )
+    if feature_mode == "binary":
+        binary_features = True
+    elif feature_mode == "numeric":
+        binary_features = False
+    else:
+        # Preserve an explicit True in a supplied config; False is the old
+        # default and is safely upgraded when every header field is binary.
+        binary_features = bool(
+            config.binary_features or schema.all_features_binary
+        )
+    if bool(config.binary_features) != binary_features:
+        config = replace(config, binary_features=binary_features)
+    resolved = "binary" if binary_features else "numeric"
+    return config, resolved
 
 
 def parse_attribute_line(line):
@@ -142,237 +169,303 @@ def load_arff_without_liac(filepath):
 
 
 def load_single_arff(filepath):
-    if liac_arff is not None:
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-            arff_data = liac_arff.load(f)
-
-        relation = arff_data.get('relation', '')
-        attr_names = []
-        attr_types = []
-        for attr in arff_data['attributes']:
-            attr_names.append(attr[0])
-            attr_types.append(attr[1])
-
-        n_attrs = len(attr_names)
-
-        rows = []
-        for row in arff_data['data']:
-            if isinstance(row, dict):
-                dense_row = [0.0] * n_attrs
-                for idx, val in row.items():
-                    dense_row[idx] = val
-                rows.append(dense_row)
-            else:
-                rows.append(list(row))
-
-        df = pd.DataFrame(rows, columns=attr_names)
+    """Compatibility loader using the same strict schema as the stream path."""
+    schema = inspect_arff_schema(filepath)
+    rows = list(iter_arff_rows(filepath, schema))
+    if rows:
+        X = np.stack([features for features, _ in rows])
+        Y = np.stack([labels for _, labels in rows])
     else:
-        df, attr_names, attr_types, relation = load_arff_without_liac(filepath)
+        X = np.empty((0, schema.n_features), dtype=np.float64)
+        Y = np.empty((0, schema.n_labels), dtype=np.int8)
+    return X, Y, list(schema.feature_names), list(schema.label_names)
 
-    n_attrs = len(attr_names)
-    
-    label_cols = []
-    feature_cols = []
-    
-    binary_cols = []
-    non_binary_cols = []
-    
-    for i, (name, atype) in enumerate(zip(attr_names, attr_types)):
-        is_binary = False
-        if isinstance(atype, (list, tuple)):
-            atype_set = set(str(v) for v in atype)
-            if atype_set == {'0', '1'} or atype_set == {0, 1}:
-                is_binary = True
-        
-        if is_binary:
-            binary_cols.append(name)
-        else:
-            non_binary_cols.append(name)
-    
-    if len(non_binary_cols) == 0:
-        feature_cols, label_cols = split_all_binary_columns(attr_names, relation)
+
+def experiment_variant(config):
+    if config.partition_mode == "flat":
+        partition = "flat-br"
+    elif config.random_label_clusters:
+        partition = "random-clusters"
+    elif config.partition_mode == "frozen":
+        partition = "frozen-clusters"
+    elif config.enable_global_trigger and config.enable_cohesion_trigger:
+        partition = "q-plus-cohesion"
+    elif config.enable_global_trigger:
+        partition = "q-only"
+    elif config.enable_cohesion_trigger:
+        partition = "cohesion-only"
     else:
-        label_cols = binary_cols
-        feature_cols = non_binary_cols
-    
-    if not label_cols:
-        raise ValueError(f"No label columns detected in {filepath}")
-    
-    if not feature_cols:
-        raise ValueError(f"No feature columns detected in {filepath}. "
-                        f"Total attributes: {n_attrs}, Binary attributes: {len(binary_cols)}")
-    
-    for col in feature_cols:
-        if df[col].dtype == object:
-            try:
-                df[col] = pd.to_numeric(df[col], errors='raise')
-            except:
-                df[col] = pd.Categorical(df[col]).codes.astype(float)
-        else:
-            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-    
-    for col in label_cols:
-        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
-    
-    X = df[feature_cols].values.astype(float)
-    Y = df[label_cols].values.astype(int)
-    
-    return X, Y, feature_cols, label_cols
-
-
-def run_experiment_realdata(arff_path, dataset_name, show_progress=True):
-    print(f"\n{'='*60}")
-    print(f"Dataset: {dataset_name}")
-    print(f"{'='*60}")
-    
-    X, Y, feature_names, label_names = load_single_arff(arff_path)
-    
-    n_total = len(X)
-    n_labels = len(label_names)
-    n_features = len(feature_names)
-    
-    X_train, X_test, Y_train, Y_test = train_test_split(
-        X, Y, test_size=0.3, random_state=42, shuffle=False
+        partition = "triggers-disabled"
+    gate = "hard" if config.hard_gate else "soft"
+    decision = config.decision_mode.replace("_", "-")
+    return "%s_%s_gamma-%g_%s" % (
+        partition, gate, config.stage_coupling_gamma, decision
     )
-    
-    n_train = len(X_train)
-    n_test = len(X_test)
-    
-    print(f"   Total samples: {n_total}, Train: {n_train}, Test: {n_test}")
-    print(f"   Features: {n_features}, Labels: {n_labels}")
-    
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
-    Y_train = np.asarray(Y_train, dtype=int)
-    Y_test = np.asarray(Y_test, dtype=int)
-    
+
+
+def run_experiment_realdata(
+    arff_path,
+    dataset_name,
+    show_progress=True,
+    model_kind="two-stage",
+    config=None,
+    feature_mode="auto",
+    injected_drift_sample=None,
+):
+    """Run full-stream test-then-train evaluation with bounded memory."""
+    print("\n%s" % ("=" * 60))
+    print("Dataset: %s" % dataset_name)
+    print("%s" % ("=" * 60))
+
+    schema = inspect_arff_schema(arff_path)
+    n_labels = schema.n_labels
+    n_features = schema.n_features
+    if model_kind not in {"two-stage", "legacy"}:
+        raise ValueError("model_kind must be 'two-stage' or 'legacy'")
+    if injected_drift_sample is not None:
+        numeric_drift_sample = float(injected_drift_sample)
+        if (not np.isfinite(numeric_drift_sample) or
+                not numeric_drift_sample.is_integer() or
+                numeric_drift_sample < 1):
+            raise ValueError(
+                "injected_drift_sample must be a positive integer or None"
+            )
+        injected_drift_sample = int(numeric_drift_sample)
+    if config is None:
+        config = TwoStageConfig()
+    elif isinstance(config, dict):
+        config = TwoStageConfig(**config)
+
     np.random.seed(42)
-    model = MLDynED(
-        n_labels=n_labels,
-        pool_size=20,
-        active_size=5,
-        lambda_init=0.5,
-        lambda_delta=0.1,
-        window_size=max(1, min(500, n_train // 2))  # Adapt window size to dataset size
+    if model_kind == "two-stage":
+        config, resolved_feature_mode = resolve_feature_mode(
+            config, schema, feature_mode
+        )
+        model = TwoStageMLDynED(
+            n_labels=n_labels, config=config, random_state=42
+        )
+        if injected_drift_sample is not None:
+            model.watch_trigger_fires_from(injected_drift_sample)
+        model_name = "TwoStageMLDynED"
+        variant = experiment_variant(model.config)
+    else:
+        model = MLDynED(n_labels=n_labels)
+        model_name = "MLDynED"
+        variant = "legacy-flat-ensemble"
+        resolved_feature_mode = "not_applicable"
+
+    print("   Protocol: full-stream test-then-train")
+    print("   Features: %d, Labels: %d" % (n_features, n_labels))
+    metric_tracker = PrequentialMultilabelMetrics(n_labels)
+    rows = iter_arff_rows(arff_path, schema)
+    rows = tqdm(
+        rows,
+        desc="   Test-then-train",
+        disable=not show_progress,
     )
-    
-    warmup_size = min(500, len(X_train_scaled))
-    model.fit(X_train_scaled[:warmup_size], Y_train[:warmup_size], show_progress=show_progress)
-    
-    n_remaining_train = len(X_train_scaled) - warmup_size
-    if n_remaining_train > 0:
-        train_stream = zip(X_train_scaled[warmup_size:], Y_train[warmup_size:])
-        for x, y_true in tqdm(train_stream, total=n_remaining_train, desc="   Learning (train)", disable=not show_progress):
-            y_pred = model.predict(x)
+    for x, y_true in rows:
+        if model_kind == "two-stage":
+            trace = model.predict_detailed(x)
+            y_pred = trace.prediction
+            scores = trace.combined_scores
+            metric_tracker.update(y_true, y_pred, scores)
+            model.learn_one(
+                x, y_true, y_pred=y_pred, prediction_trace=trace
+            )
+        else:
+            y_pred = np.asarray(model.predict(x), dtype=np.int8)
+            scores = model.last_prediction_scores.copy()
+            metric_tracker.update(y_true, y_pred, scores)
             model.learn_one(x, y_true, y_pred=y_pred)
-    
-    all_y_true = []
-    all_y_pred = []
-    correct = 0
-    drift_count = 0
-    prev_lambda = model.lambda_param
-    
-    for x, y_true in tqdm(zip(X_test_scaled, Y_test), total=n_test, desc="   Evaluating (test)", disable=not show_progress):
-        y_pred = model.predict(x)
-        all_y_true.append(y_true)
-        all_y_pred.append(y_pred)
-        if np.array_equal(y_pred, y_true):
-            correct += 1
-        
-        model.learn_one(x, y_true, y_pred=y_pred)
-        
-        if model.lambda_param < prev_lambda:
-            drift_count += 1
-        prev_lambda = model.lambda_param
-    
-    y_true_arr = np.array(all_y_true)
-    y_pred_arr = np.array(all_y_pred)
-    
-    hamming_loss = np.mean(y_true_arr != y_pred_arr)
-    hamming_score = 1 - hamming_loss
-    
-    exact_match = correct / n_test if n_test > 0 else 0.0
-    subset_accuracy = exact_match
-    
-    tp = np.sum((y_true_arr == 1) & (y_pred_arr == 1), axis=1)
-    fp = np.sum((y_true_arr == 0) & (y_pred_arr == 1), axis=1)
-    fn = np.sum((y_true_arr == 1) & (y_pred_arr == 0), axis=1)
-    tn = np.sum((y_true_arr == 0) & (y_pred_arr == 0), axis=1)
 
-    ex_precisions = safe_divide(tp, tp + fp)
-    ex_recalls = safe_divide(tp, tp + fn)
-    ex_f1s = safe_divide(2 * ex_precisions * ex_recalls, ex_precisions + ex_recalls)
-    ex_accuracies = (tp + tn) / n_labels if n_labels > 0 else np.zeros_like(tp, dtype=float)
+    metrics = metric_tracker.compute()
+    n_total = metrics.pop("n_samples")
+    print("   Processed samples: %d" % n_total)
+    print(
+        "   Subset Acc: %.2f%%, Hamming Score: %.4f, Ex-F1: %.4f, "
+        "Micro-F1: %.4f, AP: %.4f, Rank Loss: %.4f"
+        % (
+            metrics["subset_accuracy"] * 100.0,
+            metrics["hamming_score"],
+            metrics["example_f1"],
+            metrics["micro_f1"],
+            metrics["average_precision"],
+            metrics["ranking_loss"],
+        )
+    )
 
-    example_accuracy = np.mean(ex_accuracies)
-    example_precision = np.mean(ex_precisions)
-    example_recall = np.mean(ex_recalls)
-    example_f1 = np.mean(ex_f1s)
-    
-    micro_precision = precision_score(y_true_arr, y_pred_arr, average='micro', zero_division=0)
-    micro_recall = recall_score(y_true_arr, y_pred_arr, average='micro', zero_division=0)
-    micro_f1 = f1_score(y_true_arr, y_pred_arr, average='micro', zero_division=0)
-    
-    macro_precision = precision_score(y_true_arr, y_pred_arr, average='macro', zero_division=0)
-    macro_recall = recall_score(y_true_arr, y_pred_arr, average='macro', zero_division=0)
-    macro_f1 = f1_score(y_true_arr, y_pred_arr, average='macro', zero_division=0)
-    
-    print(f"   Subset Acc: {subset_accuracy*100:.2f}%, Hamming Score: {hamming_score:.4f}, "
-          f"Ex-F1: {example_f1:.4f}, Micro-F1: {micro_f1:.4f}, Drifts: {drift_count}")
-    
-    return {
-        'dataset': dataset_name,
-        'n_train': n_train,
-        'n_test': n_test,
-        'n_features': n_features,
-        'n_labels': n_labels,
-        'subset_accuracy': subset_accuracy,
-        'hamming_score': hamming_score,
-        'hamming_loss': hamming_loss,
-        'example_accuracy': example_accuracy,
-        'example_precision': example_precision,
-        'example_recall': example_recall,
-        'example_f1': example_f1,
-        'micro_precision': micro_precision,
-        'micro_recall': micro_recall,
-        'micro_f1': micro_f1,
-        'macro_precision': macro_precision,
-        'macro_recall': macro_recall,
-        'macro_f1': macro_f1,
-        'drift_count': drift_count,
-        'final_lambda': model.lambda_param
+    result = {
+        "dataset": dataset_name,
+        "model": model_name,
+        "variant": variant,
+        "protocol": "full_stream_test_then_train",
+        "n_train": 0,
+        "n_test": n_total,
+        "n_stream": n_total,
+        "n_features": n_features,
+        "n_labels": n_labels,
+        "feature_mode": resolved_feature_mode,
     }
+    result.update(metrics)
+    if model_kind == "two-stage":
+        diagnostics = model.diagnostics()
+        error = diagnostics["error_decomposition"]
+        compute = diagnostics["compute"]
+        result.update({
+            "stage1_label_miss_rate": error["stage1_label_miss_rate"],
+            "stage2_label_miss_rate": error["stage2_label_miss_rate"],
+            "stage1_cluster_miss_rate": error["stage1_cluster_miss_rate"],
+            "false_positive_gated_clusters": error[
+                "false_positive_gated_clusters"
+            ],
+            "labels_scored": compute["labels_scored"],
+            "labels_trained": compute["labels_trained"],
+            "scoring_fraction_of_flat": safe_divide(
+                compute["labels_scored"], compute["flat_scoring_equivalent"]
+            ).item(),
+            "training_fraction_of_flat": safe_divide(
+                compute["labels_trained"], compute["flat_training_equivalent"]
+            ).item(),
+            "final_gamma": model.config.stage_coupling_gamma,
+            "feature_decay": model.config.feature_decay,
+            "feature_scaler_decay": model.config.feature_scaler_decay,
+            "hard_gate": model.config.hard_gate,
+            "decision_mode": model.config.decision_mode,
+            "final_top_h": diagnostics["decision"]["top_h"]["h"],
+            "partition_mode": model.config.partition_mode,
+            "random_label_clusters": model.config.random_label_clusters,
+            "global_trigger_enabled": model.config.enable_global_trigger,
+            "cohesion_trigger_enabled": model.config.enable_cohesion_trigger,
+        })
+        result.update(compact_model_diagnostics(
+            model, injected_drift_sample=injected_drift_sample
+        ))
+    else:
+        result.update({
+            "legacy_drift_count": int(model.drift_count),
+            "final_lambda": float(model.lambda_param),
+        })
+    return result
 
 
-def run_experiment_worker(arff_path, dataset_name):
+def run_experiment_worker(
+    arff_path, dataset_name, model_kind="two-stage", config=None,
+    feature_mode="auto", injected_drift_sample=None,
+):
     log = io.StringIO()
     with redirect_stdout(log):
-        result = run_experiment_realdata(arff_path, dataset_name, show_progress=False)
+        result = run_experiment_realdata(
+            arff_path,
+            dataset_name,
+            show_progress=False,
+            model_kind=model_kind,
+            config=config,
+            feature_mode=feature_mode,
+            injected_drift_sample=injected_drift_sample,
+        )
     return result, log.getvalue()
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Prequential evaluation for Two-Stage ML-DynED and its baseline."
+    )
+    parser.add_argument("--datasets-path", default="datasets")
+    parser.add_argument(
+        "--dataset", action="append", default=None,
+        help="Run only this dataset filename or stem; repeat for several.",
+    )
+    parser.add_argument(
+        "--model", choices=("two-stage", "legacy"), default="two-stage"
+    )
+    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument(
+        "--feature-scaler-decay", type=float, default=0.0,
+        help=(
+            "Decay for scaling statistics, independent of the stage-1 "
+            "micro-cluster decay (default: cumulative)."
+        ),
+    )
+    parser.add_argument("--gate", choices=("hard", "soft"), default="hard")
+    parser.add_argument(
+        "--decision", choices=("threshold", "top-h"),
+        default="threshold",
+    )
+    parser.add_argument("--top-h-initial-cardinality", type=int, default=1)
+    parser.add_argument(
+        "--partition-mode",
+        choices=("adaptive", "frozen", "flat"),
+        default="adaptive",
+    )
+    parser.add_argument("--random-label-clusters", action="store_true")
+    parser.add_argument(
+        "--feature-mode", choices=("auto", "binary", "numeric"),
+        default="auto",
+        help="Use ARFF metadata by default; binary keeps theta=0.495.",
+    )
+    parser.add_argument("--disable-global-trigger", action="store_true")
+    parser.add_argument("--disable-cohesion-trigger", action="store_true")
+    parser.add_argument("--forced-recluster-interval", type=int, default=None)
+    parser.add_argument(
+        "--injected-drift-sample", type=int, default=None,
+        help="Optional known drift index for trigger time-to-fire reporting.",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=PARALLEL_DATASET_WORKERS,
+        help="Dataset workers; defaults to one for bounded memory.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     print("=" * 60)
-    print("ML-DynED: Multi-Label Dynamic Ensemble Diversity")
+    print("Two-Stage ML-DynED" if args.model == "two-stage" else "Legacy ML-DynED")
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
-    
-    datasets_path = 'datasets'
+
+    datasets_path = args.datasets_path
+    if not os.path.isdir(datasets_path):
+        print("Dataset directory not found: %s" % datasets_path)
+        return
     arff_files = [f for f in os.listdir(datasets_path) if f.endswith('.arff')]
     arff_files.sort()
-    
-    start_from = 'Bibtex.arff'
-    if start_from in arff_files:
-        start_idx = arff_files.index(start_from)
-        arff_files = arff_files[start_idx:]
+
+    if args.dataset:
+        requested = {
+            value.lower() if value.lower().endswith(".arff")
+            else (value + ".arff").lower()
+            for value in args.dataset
+        }
+        arff_files = [name for name in arff_files if name.lower() in requested]
     
     print(f"\nFound {len(arff_files)} datasets:")
     for f in arff_files:
         print(f"   - {f}")
     
+    if not arff_files:
+        print("\nNo matching ARFF datasets found.")
+        return
+
+    config = TwoStageConfig(
+        feature_scaler_decay=args.feature_scaler_decay,
+        stage_coupling_gamma=args.gamma,
+        hard_gate=args.gate == "hard",
+        decision_mode=args.decision.replace("-", "_"),
+        top_h_initial_cardinality=args.top_h_initial_cardinality,
+        partition_mode=args.partition_mode,
+        random_label_clusters=args.random_label_clusters,
+        enable_global_trigger=not args.disable_global_trigger,
+        enable_cohesion_trigger=not args.disable_cohesion_trigger,
+        forced_recluster_interval=args.forced_recluster_interval,
+        random_state=42,
+    )
+    if args.model == "two-stage":
+        print("\nVariant: %s" % experiment_variant(config))
+
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_file = f'results_realdata_{timestamp}.csv'
+    prefix = "twostage" if args.model == "two-stage" else "legacy"
+    output_file = f'results_{prefix}_realdata_{timestamp}.csv'
     
     results = []
     dataset_order = {f.replace('.arff', ''): i for i, f in enumerate(arff_files)}
@@ -383,26 +476,37 @@ def main():
         print(f"   [Saved to {output_file}]")
         return ordered
 
-    if PARALLEL_DATASET_WORKERS <= 1 or len(arff_files) <= 1:
+    if args.workers <= 1 or len(arff_files) <= 1:
         for arff_file in arff_files:
             arff_path = os.path.join(datasets_path, arff_file)
             dataset_name = arff_file.replace('.arff', '')
             try:
-                results.append(run_experiment_realdata(arff_path, dataset_name))
+                results.append(run_experiment_realdata(
+                    arff_path,
+                    dataset_name,
+                    model_kind=args.model,
+                    config=config,
+                    feature_mode=args.feature_mode,
+                    injected_drift_sample=args.injected_drift_sample,
+                ))
                 save_results()
             except Exception as e:
                 print(f"   ERROR: {e}")
                 traceback.print_exc()
                 continue
     else:
-        worker_count = min(PARALLEL_DATASET_WORKERS, len(arff_files))
+        worker_count = min(max(1, args.workers), len(arff_files))
         print(f"\nRunning up to {worker_count} datasets at the same time")
         with ProcessPoolExecutor(max_workers=worker_count) as executor:
             futures = {
                 executor.submit(
                     run_experiment_worker,
                     os.path.join(datasets_path, arff_file),
-                    arff_file.replace('.arff', '')
+                    arff_file.replace('.arff', ''),
+                    args.model,
+                    config,
+                    args.feature_mode,
+                    args.injected_drift_sample,
                 ): arff_file
                 for arff_file in arff_files
             }

@@ -272,6 +272,9 @@ class PredictionMixin:
 
         if len(proba_list) == 0:
             self._cached_precision_sources = None
+            self.last_prediction_scores = np.zeros(
+                self.n_labels, dtype=np.float64
+            )
             return [0] * self.n_labels
 
         proba_arr = np.stack(proba_list)
@@ -281,6 +284,12 @@ class PredictionMixin:
             sources, successful, proba_arr, coverage_arr, x_arr
         )
         self._cached_precision_sources = sources
+        # Publicly inspectable raw score vector for ranking metrics.  The
+        # legacy decision policy may select a capped/top-k mode, while this
+        # coverage-aware ensemble probability remains its continuous score.
+        self.last_prediction_scores = np.asarray(
+            sources['ensemble'], dtype=np.float64
+        ).copy()
         predictions = self._precision_prediction_from_sources(sources).tolist()
         
         return predictions
