@@ -4,7 +4,7 @@ from DynED import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
-from main_realdata import experiment_variant, resolve_feature_mode
+from main_realdata import experiment_variant
 import os
 import glob
 from datetime import datetime
@@ -21,7 +21,6 @@ def load_synthetic_arff(filepath):
 
 def run_experiment(
     filepath, dataset_name, batch_train_ratio=0.0, config=None,
-    feature_mode="auto",
 ):
     print(f"\n{'='*60}")
     print(f"Dataset: {dataset_name}")
@@ -51,9 +50,6 @@ def run_experiment(
         config = TwoStageConfig(random_state=42)
     elif isinstance(config, dict):
         config = TwoStageConfig(**config)
-    config, resolved_feature_mode = resolve_feature_mode(
-        config, schema, feature_mode
-    )
     model = TwoStageMLDynED(n_labels=n_labels, config=config)
 
     if batch_size > 0:
@@ -114,16 +110,12 @@ def run_experiment(
         'preq_eval_samples': n_preq,
         'n_features': n_features,
         'n_labels': n_labels,
-        'feature_mode': resolved_feature_mode,
-        'feature_decay': model.config.feature_decay,
-        'feature_scaler_decay': model.config.feature_scaler_decay,
+        'feature_microclusters_enabled': False,
         'stage2_preprocessing': model.config.stage2_preprocessing,
         'stage2_scaler_decay': model.config.stage2_scaler_decay,
         'stage2_scaler_clip': model.config.stage2_scaler_clip,
         'stage2_scaler_floor': model.config.stage2_scaler_floor,
-        'stage1_label_miss_rate': error_diagnostics['stage1_label_miss_rate'],
-        'stage2_label_miss_rate': error_diagnostics['stage2_label_miss_rate'],
-        'final_gamma': model.config.stage_coupling_gamma,
+        'label_miss_rate': error_diagnostics['label_miss_rate'],
         'decision_mode': model.config.decision_mode,
         'final_top_h': diagnostics['decision']['top_h']['h'],
     }
@@ -134,7 +126,7 @@ def run_experiment(
 
 def main():
     print("=" * 60)
-    print("Two-Stage ML-DynED")
+    print("No-Feature-Clusters ML-DynED")
     print("Prequential Evaluation on All Synthetic Datasets")
     print("=" * 60)
 

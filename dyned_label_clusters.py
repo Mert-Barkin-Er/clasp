@@ -736,8 +736,8 @@ class LabelClusterManager:
     def label_to_partition_index(self) -> np.ndarray:
         """Map labels to contiguous positions in :attr:`partition`.
 
-        Stage-1 score vectors should use this mapping; stable IDs are intended
-        for state migration and can contain gaps after merges.
+        Contiguous vectors should use this mapping; stable IDs are intended for
+        state migration and can contain gaps after merges.
         """
 
         position = {

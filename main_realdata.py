@@ -4,7 +4,6 @@ import re
 import argparse
 import numpy as np
 import pandas as pd
-from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from DynED import MLDynED, TwoStageConfig, TwoStageMLDynED
@@ -32,28 +31,6 @@ def safe_divide(numer, denom):
     numer = np.asarray(numer, dtype=float)
     denom = np.asarray(denom, dtype=float)
     return np.divide(numer, denom, out=np.zeros_like(numer, dtype=float), where=denom != 0)
-
-
-def resolve_feature_mode(config, schema, feature_mode="auto"):
-    """Resolve binary radius handling from ARFF metadata or an override."""
-    if feature_mode not in {"auto", "binary", "numeric"}:
-        raise ValueError(
-            "feature_mode must be 'auto', 'binary', or 'numeric'."
-        )
-    if feature_mode == "binary":
-        binary_features = True
-    elif feature_mode == "numeric":
-        binary_features = False
-    else:
-        # Preserve an explicit True in a supplied config; False is the old
-        # default and is safely upgraded when every header field is binary.
-        binary_features = bool(
-            config.binary_features or schema.all_features_binary
-        )
-    if bool(config.binary_features) != binary_features:
-        config = replace(config, binary_features=binary_features)
-    resolved = "binary" if binary_features else "numeric"
-    return config, resolved
 
 
 def parse_attribute_line(line):
@@ -196,7 +173,6 @@ def experiment_variant(config):
         partition = "cohesion-only"
     else:
         partition = "triggers-disabled"
-    gate = "hard" if config.hard_gate else "soft"
     decision = config.decision_mode.replace("_", "-")
     stage2_mode = config.stage2_preprocessing
     if stage2_mode in {"sparse_rms", "rms"}:
@@ -210,8 +186,8 @@ def experiment_variant(config):
             config.stage2_scaler_floor,
             clip,
         )
-    return "%s_%s_gamma-%g_%s_stage2-%s" % (
-        partition, gate, config.stage_coupling_gamma, decision, stage2_mode
+    return "no-feature-clusters_%s_%s_stage2-%s" % (
+        partition, decision, stage2_mode
     )
 
 
@@ -221,7 +197,6 @@ def run_experiment_realdata(
     show_progress=True,
     model_kind="two-stage",
     config=None,
-    feature_mode="auto",
     injected_drift_sample=None,
 ):
     """Run full-stream test-then-train evaluation with bounded memory."""
@@ -250,9 +225,6 @@ def run_experiment_realdata(
 
     np.random.seed(42)
     if model_kind == "two-stage":
-        config, resolved_feature_mode = resolve_feature_mode(
-            config, schema, feature_mode
-        )
         model = TwoStageMLDynED(
             n_labels=n_labels, config=config, random_state=42
         )
@@ -264,7 +236,6 @@ def run_experiment_realdata(
         model = MLDynED(n_labels=n_labels)
         model_name = "MLDynED"
         variant = "legacy-flat-ensemble"
-        resolved_feature_mode = "not_applicable"
 
     print("   Protocol: full-stream test-then-train")
     print("   Features: %d, Labels: %d" % (n_features, n_labels))
@@ -316,7 +287,6 @@ def run_experiment_realdata(
         "n_stream": n_total,
         "n_features": n_features,
         "n_labels": n_labels,
-        "feature_mode": resolved_feature_mode,
     }
     result.update(metrics)
     if model_kind == "two-stage":
@@ -324,12 +294,8 @@ def run_experiment_realdata(
         error = diagnostics["error_decomposition"]
         compute = diagnostics["compute"]
         result.update({
-            "stage1_label_miss_rate": error["stage1_label_miss_rate"],
-            "stage2_label_miss_rate": error["stage2_label_miss_rate"],
-            "stage1_cluster_miss_rate": error["stage1_cluster_miss_rate"],
-            "false_positive_gated_clusters": error[
-                "false_positive_gated_clusters"
-            ],
+            "label_miss_rate": error["label_miss_rate"],
+            "feature_microclusters_enabled": False,
             "labels_scored": compute["labels_scored"],
             "labels_trained": compute["labels_trained"],
             "scoring_fraction_of_flat": safe_divide(
@@ -338,14 +304,10 @@ def run_experiment_realdata(
             "training_fraction_of_flat": safe_divide(
                 compute["labels_trained"], compute["flat_training_equivalent"]
             ).item(),
-            "final_gamma": model.config.stage_coupling_gamma,
-            "feature_decay": model.config.feature_decay,
-            "feature_scaler_decay": model.config.feature_scaler_decay,
             "stage2_preprocessing": model.config.stage2_preprocessing,
             "stage2_scaler_decay": model.config.stage2_scaler_decay,
             "stage2_scaler_clip": model.config.stage2_scaler_clip,
             "stage2_scaler_floor": model.config.stage2_scaler_floor,
-            "hard_gate": model.config.hard_gate,
             "decision_mode": model.config.decision_mode,
             "final_top_h": diagnostics["decision"]["top_h"]["h"],
             "partition_mode": model.config.partition_mode,
@@ -366,7 +328,7 @@ def run_experiment_realdata(
 
 def run_experiment_worker(
     arff_path, dataset_name, model_kind="two-stage", config=None,
-    feature_mode="auto", injected_drift_sample=None,
+    injected_drift_sample=None,
 ):
     log = io.StringIO()
     with redirect_stdout(log):
@@ -376,7 +338,6 @@ def run_experiment_worker(
             show_progress=False,
             model_kind=model_kind,
             config=config,
-            feature_mode=feature_mode,
             injected_drift_sample=injected_drift_sample,
         )
     return result, log.getvalue()
@@ -384,7 +345,10 @@ def run_experiment_worker(
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Prequential evaluation for Two-Stage ML-DynED and its baseline."
+        description=(
+            "Prequential evaluation for no-feature-clusters ML-DynED "
+            "and its baseline."
+        )
     )
     parser.add_argument("--datasets-path", default="datasets")
     parser.add_argument(
@@ -394,28 +358,18 @@ def parse_args(argv=None):
     parser.add_argument(
         "--model", choices=("two-stage", "legacy"), default="two-stage"
     )
-    parser.add_argument("--gamma", type=float, default=1.0)
-    parser.add_argument(
-        "--feature-scaler-decay", type=float, default=0.0,
-        help=(
-            "Decay for scaling statistics, independent of the stage-1 "
-            "micro-cluster decay (default: cumulative)."
-        ),
-    )
     parser.add_argument(
         "--stage2-preprocessing",
-        choices=("sparse-rms", "rms", "none", "shared"),
+        choices=("sparse-rms", "rms", "none"),
         default="sparse-rms",
         help=(
             "Stage-2 feature input: modal sparse-safe RMS scaling "
-            "(default), plain RMS, raw features, or legacy shared "
-            "stage-1 coordinates."
+            "(default), plain RMS, or raw features."
         ),
     )
     parser.add_argument("--stage2-scaler-decay", type=float, default=0.0)
     parser.add_argument("--stage2-scaler-floor", type=float, default=0.01)
     parser.add_argument("--stage2-scaler-clip", type=float, default=10.0)
-    parser.add_argument("--gate", choices=("hard", "soft"), default="hard")
     parser.add_argument(
         "--decision", choices=("threshold", "top-h"),
         default="threshold",
@@ -427,11 +381,6 @@ def parse_args(argv=None):
         default="adaptive",
     )
     parser.add_argument("--random-label-clusters", action="store_true")
-    parser.add_argument(
-        "--feature-mode", choices=("auto", "binary", "numeric"),
-        default="auto",
-        help="Use ARFF metadata by default; binary keeps theta=0.495.",
-    )
     parser.add_argument("--disable-global-trigger", action="store_true")
     parser.add_argument("--disable-cohesion-trigger", action="store_true")
     parser.add_argument("--forced-recluster-interval", type=int, default=None)
@@ -449,7 +398,10 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     print("=" * 60)
-    print("Two-Stage ML-DynED" if args.model == "two-stage" else "Legacy ML-DynED")
+    print(
+        "No-Feature-Clusters ML-DynED"
+        if args.model == "two-stage" else "Legacy ML-DynED"
+    )
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
 
@@ -477,13 +429,10 @@ def main(argv=None):
         return
 
     config = TwoStageConfig(
-        feature_scaler_decay=args.feature_scaler_decay,
         stage2_preprocessing=args.stage2_preprocessing.replace("-", "_"),
         stage2_scaler_decay=args.stage2_scaler_decay,
         stage2_scaler_floor=args.stage2_scaler_floor,
         stage2_scaler_clip=args.stage2_scaler_clip,
-        stage_coupling_gamma=args.gamma,
-        hard_gate=args.gate == "hard",
         decision_mode=args.decision.replace("-", "_"),
         top_h_initial_cardinality=args.top_h_initial_cardinality,
         partition_mode=args.partition_mode,
@@ -519,7 +468,6 @@ def main(argv=None):
                     dataset_name,
                     model_kind=args.model,
                     config=config,
-                    feature_mode=args.feature_mode,
                     injected_drift_sample=args.injected_drift_sample,
                 ))
                 save_results()
@@ -538,7 +486,6 @@ def main(argv=None):
                     arff_file.replace('.arff', ''),
                     args.model,
                     config,
-                    args.feature_mode,
                     args.injected_drift_sample,
                 ): arff_file
                 for arff_file in arff_files

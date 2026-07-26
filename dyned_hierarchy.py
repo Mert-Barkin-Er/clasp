@@ -1,4 +1,4 @@
-"""Public facade for the two-stage label-cluster ML-DynED architecture."""
+"""Public facade for ML-DynED without feature micro-clusters."""
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 import pickle
@@ -12,7 +12,6 @@ from dyned_score_thresholds import ScoreThresholdOptimizer
 from dyned_two_stage import (
     GateSelection,
     OnlineBinaryRelevance,
-    Stage1MicroClusterPredictor,
     TwoStageLabelClusterModel,
     TwoStagePrediction,
 )
@@ -20,22 +19,7 @@ from dyned_two_stage import (
 
 @dataclass(frozen=True)
 class TwoStageConfig:
-    """Tuning parameters for :class:`TwoStageMLDynED`.
-
-    Micro-cluster fading, feature scaling, and co-occurrence fading use
-    independent decay rates because they operate on different time scales.
-    """
-
-    feature_decay: float = 0.25
-    stage1_neighbors: int = 3
-    mature_microcluster_weight: float = 3.0
-    microcluster_radius: object = None
-    binary_features: bool = False
-    standardize_features: bool = True
-    radius_calibration_samples: int = 100
-    radius_quantile: float = 0.75
-    distance_weighting: bool = False
-    microcluster_prune_weight: float = 1e-8
+    """Tuning parameters for the no-feature-cluster ML-DynED variant."""
 
     cooccurrence_decay: float = 0.001
     confidence: float = 0.05
@@ -53,10 +37,6 @@ class TwoStageConfig:
     random_label_clusters: bool = False
     nursery_min_label_mass: object = None
 
-    gate_threshold: float = 0.05
-    gate_margin: int = 1
-    stage_coupling_gamma: float = 1.0
-    hard_gate: bool = True
     decision_mode: str = "threshold"
     top_h_initial_cardinality: int = 1
 
@@ -74,9 +54,6 @@ class TwoStageConfig:
 
     random_state: int = 0
     event_history_size: int = 100
-    # New fields stay appended for positional compatibility with the original
-    # dataclass API.
-    feature_scaler_decay: float = 0.0
     stage2_preprocessing: str = "sparse_rms"
     stage2_scaler_decay: float = 0.0
     stage2_scaler_clip: object = 10.0
@@ -84,21 +61,14 @@ class TwoStageConfig:
 
     def validate(self):
         finite_values = {
-            "feature_decay": self.feature_decay,
-            "feature_scaler_decay": self.feature_scaler_decay,
             "stage2_scaler_decay": self.stage2_scaler_decay,
             "stage2_scaler_floor": self.stage2_scaler_floor,
-            "mature_microcluster_weight": self.mature_microcluster_weight,
-            "radius_quantile": self.radius_quantile,
-            "microcluster_prune_weight": self.microcluster_prune_weight,
             "cooccurrence_decay": self.cooccurrence_decay,
             "confidence": self.confidence,
             "global_min_effective_samples": self.global_min_effective_samples,
             "cohesion_min_effective_samples": self.cohesion_min_effective_samples,
             "louvain_resolution": self.louvain_resolution,
             "affinity_edge_threshold": self.affinity_edge_threshold,
-            "gate_threshold": self.gate_threshold,
-            "stage_coupling_gamma": self.stage_coupling_gamma,
             "stage2_learning_rate": self.stage2_learning_rate,
             "stage2_l2": self.stage2_l2,
             "migration_learning_rate_boost": self.migration_learning_rate_boost,
@@ -106,8 +76,6 @@ class TwoStageConfig:
             "threshold_recall_floor_fraction": self.threshold_recall_floor_fraction,
             "initial_label_threshold": self.initial_label_threshold,
         }
-        if self.microcluster_radius is not None:
-            finite_values["microcluster_radius"] = self.microcluster_radius
         if self.nursery_min_label_mass is not None:
             finite_values["nursery_min_label_mass"] = self.nursery_min_label_mass
         if self.stage2_scaler_clip is not None:
@@ -125,8 +93,6 @@ class TwoStageConfig:
                 % ", ".join(invalid)
             )
         positive_integer_values = {
-            "stage1_neighbors": self.stage1_neighbors,
-            "radius_calibration_samples": self.radius_calibration_samples,
             "max_cluster_size": self.max_cluster_size,
             "threshold_history_size": self.threshold_history_size,
             "threshold_min_samples": self.threshold_min_samples,
@@ -134,7 +100,6 @@ class TwoStageConfig:
             "event_history_size": self.event_history_size,
         }
         nonnegative_integer_values = {
-            "gate_margin": self.gate_margin,
             "top_h_initial_cardinality": self.top_h_initial_cardinality,
             "migration_adaptation_updates": self.migration_adaptation_updates,
             "random_state": self.random_state,
@@ -162,27 +127,9 @@ class TwoStageConfig:
             number = float(value)
             if (not np.isfinite(number) or not number.is_integer() or number < 1):
                 raise ValueError("%s must be a positive integer or None." % name)
-        if (self.feature_decay < 0.0 or
-                self.feature_scaler_decay < 0.0 or
-                self.stage2_scaler_decay < 0.0 or
+        if (self.stage2_scaler_decay < 0.0 or
                 self.cooccurrence_decay < 0.0):
             raise ValueError("Decay rates must be non-negative.")
-        if self.stage1_neighbors < 1:
-            raise ValueError("stage1_neighbors must be positive.")
-        if self.mature_microcluster_weight < 0.0:
-            raise ValueError("mature_microcluster_weight cannot be negative.")
-        if self.microcluster_radius is not None and self.microcluster_radius < 0.0:
-            raise ValueError("microcluster_radius cannot be negative.")
-        if self.radius_calibration_samples < 1:
-            raise ValueError("radius_calibration_samples must be positive.")
-        if not 0.0 <= self.radius_quantile <= 1.0:
-            raise ValueError("radius_quantile must lie in [0, 1].")
-        if not 0.0 <= self.gate_threshold <= 1.0:
-            raise ValueError("gate_threshold must lie in [0, 1].")
-        if self.gate_margin < 0:
-            raise ValueError("gate_margin cannot be negative.")
-        if not 0.0 <= self.stage_coupling_gamma <= 1.0:
-            raise ValueError("stage_coupling_gamma must lie in [0, 1].")
         if not 0.0 <= self.initial_label_threshold <= 1.0:
             raise ValueError("initial_label_threshold must lie in [0, 1].")
         if self.threshold_fbeta <= 0.0:
@@ -203,11 +150,9 @@ class TwoStageConfig:
             )
         if self.decision_mode not in {"threshold", "top_h"}:
             raise ValueError("decision_mode must be 'threshold' or 'top_h'.")
-        if self.stage2_preprocessing not in {
-                "sparse_rms", "rms", "none", "shared"}:
+        if self.stage2_preprocessing not in {"sparse_rms", "rms", "none"}:
             raise ValueError(
-                "stage2_preprocessing must be 'sparse_rms', 'rms', "
-                "'none', or 'shared'."
+                "stage2_preprocessing must be 'sparse_rms', 'rms', or 'none'."
             )
         if (self.stage2_scaler_clip is not None and
                 self.stage2_scaler_clip <= 0.0):
@@ -263,13 +208,14 @@ def _json_safe(value):
 
 
 class TwoStageMLDynED:
-    """Streaming two-stage classifier with adaptive label partitions.
+    """Streaming full-BR classifier with adaptive label partitions.
 
     The familiar ``predict(x)`` then ``learn_one(x, y)`` workflow is
-    preserved.  ``predict_scores`` and ``predict_detailed`` expose the raw
-    combined scores and gate trace needed for ranking metrics and error
-    decomposition.
+    preserved. Feature micro-clusters and feature-space routing are absent:
+    every label is scored and trained for every stream row.
     """
+
+    ARCHITECTURE_VERSION = "no_feature_clusters_v1"
 
     def __init__(self, n_labels, config=None, stage2_factory=None,
                  stage2_drift_response=None, **overrides):
@@ -290,6 +236,7 @@ class TwoStageMLDynED:
         if overrides:
             config = replace(config, **overrides)
         self.config = config.validate()
+        self.architecture_version = self.ARCHITECTURE_VERSION
 
         partition_config = LabelClusterConfig(
             decay_rate=self.config.cooccurrence_decay,
@@ -324,21 +271,6 @@ class TwoStageMLDynED:
         )
         initial_partition = self.partition_manager.partition
 
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=self.n_labels,
-            partition=initial_partition,
-            decay_rate=self.config.feature_decay,
-            k_neighbors=self.config.stage1_neighbors,
-            mature_weight=self.config.mature_microcluster_weight,
-            theta=self.config.microcluster_radius,
-            binary_features=self.config.binary_features,
-            standardize=self.config.standardize_features,
-            standardizer_decay=self.config.feature_scaler_decay,
-            theta_warmup=self.config.radius_calibration_samples,
-            theta_quantile=self.config.radius_quantile,
-            distance_weighting=self.config.distance_weighting,
-            prune_weight=self.config.microcluster_prune_weight,
-        )
         stage2 = OnlineBinaryRelevance(
             n_labels=self.n_labels,
             learning_rate=self.config.stage2_learning_rate,
@@ -351,31 +283,16 @@ class TwoStageMLDynED:
             drift_adaptation_updates=(
                 self.config.migration_adaptation_updates
             ),
-            preprocessing=(
-                "none"
-                if self.config.stage2_preprocessing == "shared"
-                else self.config.stage2_preprocessing
-            ),
+            preprocessing=self.config.stage2_preprocessing,
             scaler_decay=self.config.stage2_scaler_decay,
             scaler_clip=self.config.stage2_scaler_clip,
             scaler_floor=self.config.stage2_scaler_floor,
+            conditional_training=False,
         )
         self.model = TwoStageLabelClusterModel(
             n_labels=self.n_labels,
             partition=initial_partition,
-            gamma=self.config.stage_coupling_gamma,
-            gate_threshold=self.config.gate_threshold,
-            r_margin=self.config.gate_margin,
-            gate_decay=self.config.cooccurrence_decay,
-            delta=self.config.confidence,
-            hard_gate=self.config.hard_gate,
-            stage1=stage1,
             stage2=stage2,
-            stage2_input_source=(
-                "stage1"
-                if self.config.stage2_preprocessing == "shared"
-                else "raw"
-            ),
         )
 
         self.threshold_optimizer = ScoreThresholdOptimizer(
@@ -402,11 +319,7 @@ class TwoStageMLDynED:
         self._event_history = deque(maxlen=self.config.event_history_size)
         self._metric_samples = 0
         self._true_label_count = 0
-        self._stage1_missed_labels = 0
-        self._stage2_missed_labels = 0
-        self._stage1_missed_clusters = 0
-        self._true_cluster_count = 0
-        self._false_positive_gates = 0
+        self._missed_labels = 0
         self._labels_scored = 0
         self._labels_trained = 0
         self._training_samples_counted = 0
@@ -468,13 +381,9 @@ class TwoStageMLDynED:
             prediction = self.threshold_optimizer.predict(result.combined_scores)
             decision_h = None
         else:
-            eligible_labels = tuple(
-                label
-                for cluster_index in result.gate.gated_clusters
-                for label in self.partition[cluster_index]
-            )
             prediction = self.top_h_tracker.predict(
-                result.combined_scores, eligible_labels=eligible_labels
+                result.combined_scores,
+                eligible_labels=tuple(range(self.n_labels)),
             )
             decision_h = int(self.top_h_tracker.h)
         trace = PredictionTrace(
@@ -539,16 +448,8 @@ class TwoStageMLDynED:
         )
         self._metric_samples += 1
         self._true_label_count += len(details["true_labels"])
-        self._stage1_missed_labels += len(details["stage1_missed_labels"])
-        self._stage2_missed_labels += len(details["stage2_missed_labels"])
-        self._stage1_missed_clusters += len(details["stage1_missed_clusters"])
-        self._true_cluster_count += len(details["true_active_clusters"])
-        self._false_positive_gates += len(
-            details["false_positive_gated_clusters"]
-        )
-        self._labels_scored += sum(
-            len(trace.partition[index]) for index in trace.gate.gated_clusters
-        )
+        self._missed_labels += len(details["missed_labels"])
+        self._labels_scored += self.n_labels
 
     @staticmethod
     def _event_summary(event):
@@ -575,16 +476,10 @@ class TwoStageMLDynED:
         self._nursery_labels = nursery
 
     def _handle_partition_event(self, event):
-        same_width = len(event.old_parts) == len(event.new_parts)
-        stable_majority = (
-            same_width
-            and 2 * len(event.preserved_cluster_ids) > len(event.new_parts)
-        )
         self.model.on_partition_change(
             event.old_parts,
             event.new_parts,
             moved_labels=event.conditioning_changed_labels,
-            preserve_gate_history=stable_majority,
         )
         self.partition_version += 1
         if self.config.decision_mode == "threshold":
@@ -623,7 +518,7 @@ class TwoStageMLDynED:
         if y_pred is not None:
             supplied = self._validate_labels(y_pred)
             # A caller may deliberately evaluate a different decision rule;
-            # score/gate attribution still uses the emitted trace.
+            # diagnostic attribution still uses the emitted trace.
             del supplied
 
         if record_metrics:
@@ -669,7 +564,7 @@ class TwoStageMLDynED:
         iterator = tqdm(
             iterator,
             total=len(X),
-            desc="   Training two-stage model",
+            desc="   Training no-feature-clusters model",
             disable=not show_progress,
         )
         for x, y in iterator:
@@ -687,11 +582,7 @@ class TwoStageMLDynED:
         """Reset metric/compute counters without changing learned state."""
         self._metric_samples = 0
         self._true_label_count = 0
-        self._stage1_missed_labels = 0
-        self._stage2_missed_labels = 0
-        self._stage1_missed_clusters = 0
-        self._true_cluster_count = 0
-        self._false_positive_gates = 0
+        self._missed_labels = 0
         self._labels_scored = 0
         self._labels_trained = 0
         self._training_samples_counted = 0
@@ -699,10 +590,10 @@ class TwoStageMLDynED:
 
     def diagnostics(self):
         label_denominator = max(1, self._true_label_count)
-        cluster_denominator = max(1, self._true_cluster_count)
         partition_diagnostics = self.partition_manager.diagnostics
         diagnostics = {
             "samples_seen": int(self.samples_seen),
+            "feature_microclusters_enabled": False,
             "partition_version": int(self.partition_version),
             "partition": [list(cluster) for cluster in self.partition],
             "partition_changes": int(self.partition_change_count),
@@ -717,20 +608,8 @@ class TwoStageMLDynED:
             "error_decomposition": {
                 "prequential_samples": int(self._metric_samples),
                 "true_labels": int(self._true_label_count),
-                "stage1_missed_labels": int(self._stage1_missed_labels),
-                "stage2_missed_labels": int(self._stage2_missed_labels),
-                "stage1_label_miss_rate": (
-                    self._stage1_missed_labels / label_denominator
-                ),
-                "stage2_label_miss_rate": (
-                    self._stage2_missed_labels / label_denominator
-                ),
-                "stage1_cluster_miss_rate": (
-                    self._stage1_missed_clusters / cluster_denominator
-                ),
-                "false_positive_gated_clusters": int(
-                    self._false_positive_gates
-                ),
+                "missed_labels": int(self._missed_labels),
+                "label_miss_rate": self._missed_labels / label_denominator,
             },
             "compute": {
                 "labels_scored": int(self._labels_scored),
@@ -790,51 +669,23 @@ class TwoStageMLDynED:
         model = pickle.loads(payload)
         if not isinstance(model, cls):
             raise TypeError("Serialized payload is not a TwoStageMLDynED model.")
-        config_state = vars(model.config)
-        config_updates = {}
-        if "feature_scaler_decay" not in config_state:
-            # Legacy checkpoints coupled scaling to feature decay. Preserve
-            # their operational state and make the restored config truthful.
-            config_updates["feature_scaler_decay"] = float(
-                model.model.stage1.standardizer.decay_rate
+        if (getattr(model, "architecture_version", None) !=
+                cls.ARCHITECTURE_VERSION):
+            raise ValueError(
+                "Legacy feature-micro-cluster checkpoints are incompatible "
+                "with the no-feature-clusters architecture."
+            )
+        if hasattr(model.model, "stage1"):
+            raise ValueError(
+                "Checkpoint contains feature-cluster state and is not a "
+                "no-feature-clusters checkpoint."
             )
         stage2 = model.model.stage2
-        runtime_scaler = getattr(stage2, "feature_scaler", None)
-        if "stage2_preprocessing" not in config_state:
-            source = getattr(model.model, "stage2_input_source", "stage1")
-            runtime_preprocessing = getattr(stage2, "preprocessing", "none")
-            config_updates["stage2_preprocessing"] = (
-                "shared" if source == "stage1" else runtime_preprocessing
+        if getattr(stage2, "conditional_training", True):
+            raise ValueError(
+                "Checkpoint contains conditional stage-2 learners and is not "
+                "a no-feature-clusters checkpoint."
             )
-        if "stage2_scaler_decay" not in config_state:
-            config_updates["stage2_scaler_decay"] = (
-                0.0 if runtime_scaler is None
-                else float(runtime_scaler.decay_rate)
-            )
-        if "stage2_scaler_clip" not in config_state:
-            config_updates["stage2_scaler_clip"] = (
-                10.0 if runtime_scaler is None
-                else runtime_scaler.clip_value
-            )
-        if "stage2_scaler_floor" not in config_state:
-            config_updates["stage2_scaler_floor"] = (
-                0.01 if runtime_scaler is None
-                else float(runtime_scaler.scale_floor)
-            )
-        if config_updates:
-            model.config = replace(
-                model.config,
-                **config_updates
-            )
-        # Materialize fields absent from pre-preprocessing checkpoints.  The
-        # runtime fallbacks above make inspection safe, but explicit state
-        # keeps subsequently saved checkpoints self-describing.
-        if not hasattr(model.model, "stage2_input_source"):
-            model.model.stage2_input_source = "stage1"
-        if not hasattr(stage2, "preprocessing"):
-            stage2.preprocessing = "none"
-        if not hasattr(stage2, "feature_scaler"):
-            stage2.feature_scaler = None
         if stage2_drift_response is not None:
             model.model.stage2.drift_response = stage2_drift_response
             model.serialization_callback_omitted = False
