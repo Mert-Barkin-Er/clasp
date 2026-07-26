@@ -4,3 +4,5 @@
 *.json
 *.pyc
 datasets/
+*.docx
+*.png
