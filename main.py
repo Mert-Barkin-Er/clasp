@@ -92,6 +92,7 @@ def run_experiment(
         raise RuntimeError("metric tracker sample count is inconsistent.")
     diagnostics = model.diagnostics()
     error_diagnostics = diagnostics["error_decomposition"]
+    compute_diagnostics = diagnostics["compute"]
 
     print(f"   Exact Match: {metric_values['exact_match_accuracy']*100:.2f}%, "
           f"Hamming Loss: {metric_values['hamming_loss']:.4f}, "
@@ -116,6 +117,47 @@ def run_experiment(
         'stage2_scaler_clip': model.config.stage2_scaler_clip,
         'stage2_scaler_floor': model.config.stage2_scaler_floor,
         'label_miss_rate': error_diagnostics['label_miss_rate'],
+        'activation_cluster_miss_rate': error_diagnostics[
+            'activation_cluster_miss_rate'
+        ],
+        'activation_label_miss_rate': error_diagnostics[
+            'activation_label_miss_rate'
+        ],
+        'br_label_miss_rate': error_diagnostics['br_label_miss_rate'],
+        'activation_missed_clusters': error_diagnostics[
+            'activation_missed_clusters'
+        ],
+        'activation_missed_labels': error_diagnostics[
+            'activation_missed_labels'
+        ],
+        'br_missed_labels': error_diagnostics['br_missed_labels'],
+        'false_negative_labels': error_diagnostics['missed_labels'],
+        'false_positive_activated_clusters': error_diagnostics[
+            'false_positive_activated_clusters'
+        ],
+        'activators_scored': compute_diagnostics['activators_scored'],
+        'activators_trained': compute_diagnostics['activators_trained'],
+        'labels_scored': compute_diagnostics['labels_scored'],
+        'labels_trained': compute_diagnostics['labels_trained'],
+        'scoring_fraction_of_flat': (
+            compute_diagnostics['labels_scored'] /
+            compute_diagnostics['flat_scoring_equivalent']
+            if compute_diagnostics['flat_scoring_equivalent'] else 0.0
+        ),
+        'training_fraction_of_flat': (
+            compute_diagnostics['labels_trained'] /
+            compute_diagnostics['flat_training_equivalent']
+            if compute_diagnostics['flat_training_equivalent'] else 0.0
+        ),
+        'final_gamma': model.config.stage_coupling_gamma,
+        'activation_threshold': model.config.gate_threshold,
+        'activation_margin': model.config.gate_margin,
+        'activation_learning_rate': model.config.activation_learning_rate,
+        'activation_l2': model.config.activation_l2,
+        'activation_preprocessing': model.config.activation_preprocessing,
+        'activation_scaler_decay': model.config.activation_scaler_decay,
+        'activation_scaler_clip': model.config.activation_scaler_clip,
+        'activation_scaler_floor': model.config.activation_scaler_floor,
         'decision_mode': model.config.decision_mode,
         'final_top_h': diagnostics['decision']['top_h']['h'],
     }

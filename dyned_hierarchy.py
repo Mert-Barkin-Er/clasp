@@ -1,4 +1,4 @@
-"""Public facade for ML-DynED without feature micro-clusters."""
+"""Public facade for ML-DynED with logistic label-cluster activation."""
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 import pickle
@@ -12,6 +12,7 @@ from dyned_score_thresholds import ScoreThresholdOptimizer
 from dyned_two_stage import (
     GateSelection,
     OnlineBinaryRelevance,
+    OnlineClusterActivation,
     TwoStageLabelClusterModel,
     TwoStagePrediction,
 )
@@ -19,7 +20,7 @@ from dyned_two_stage import (
 
 @dataclass(frozen=True)
 class TwoStageConfig:
-    """Tuning parameters for the no-feature-cluster ML-DynED variant."""
+    """Tuning parameters for ML-DynED without feature micro-clusters."""
 
     cooccurrence_decay: float = 0.001
     confidence: float = 0.05
@@ -36,6 +37,16 @@ class TwoStageConfig:
     enable_cohesion_trigger: bool = True
     random_label_clusters: bool = False
     nursery_min_label_mass: object = None
+
+    activation_learning_rate: float = 0.05
+    activation_l2: float = 0.0
+    activation_preprocessing: str = "sparse_rms"
+    activation_scaler_decay: float = 0.0
+    activation_scaler_clip: object = 10.0
+    activation_scaler_floor: float = 0.01
+    gate_threshold: float = 0.05
+    gate_margin: int = 1
+    stage_coupling_gamma: float = 1.0
 
     decision_mode: str = "threshold"
     top_h_initial_cardinality: int = 1
@@ -61,6 +72,8 @@ class TwoStageConfig:
 
     def validate(self):
         finite_values = {
+            "activation_scaler_decay": self.activation_scaler_decay,
+            "activation_scaler_floor": self.activation_scaler_floor,
             "stage2_scaler_decay": self.stage2_scaler_decay,
             "stage2_scaler_floor": self.stage2_scaler_floor,
             "cooccurrence_decay": self.cooccurrence_decay,
@@ -69,6 +82,10 @@ class TwoStageConfig:
             "cohesion_min_effective_samples": self.cohesion_min_effective_samples,
             "louvain_resolution": self.louvain_resolution,
             "affinity_edge_threshold": self.affinity_edge_threshold,
+            "activation_learning_rate": self.activation_learning_rate,
+            "activation_l2": self.activation_l2,
+            "gate_threshold": self.gate_threshold,
+            "stage_coupling_gamma": self.stage_coupling_gamma,
             "stage2_learning_rate": self.stage2_learning_rate,
             "stage2_l2": self.stage2_l2,
             "migration_learning_rate_boost": self.migration_learning_rate_boost,
@@ -78,6 +95,10 @@ class TwoStageConfig:
         }
         if self.nursery_min_label_mass is not None:
             finite_values["nursery_min_label_mass"] = self.nursery_min_label_mass
+        if self.activation_scaler_clip is not None:
+            finite_values["activation_scaler_clip"] = (
+                self.activation_scaler_clip
+            )
         if self.stage2_scaler_clip is not None:
             finite_values["stage2_scaler_clip"] = self.stage2_scaler_clip
         try:
@@ -100,6 +121,7 @@ class TwoStageConfig:
             "event_history_size": self.event_history_size,
         }
         nonnegative_integer_values = {
+            "gate_margin": self.gate_margin,
             "top_h_initial_cardinality": self.top_h_initial_cardinality,
             "migration_adaptation_updates": self.migration_adaptation_updates,
             "random_state": self.random_state,
@@ -127,13 +149,22 @@ class TwoStageConfig:
             number = float(value)
             if (not np.isfinite(number) or not number.is_integer() or number < 1):
                 raise ValueError("%s must be a positive integer or None." % name)
-        if (self.stage2_scaler_decay < 0.0 or
+        if (self.activation_scaler_decay < 0.0 or
+                self.stage2_scaler_decay < 0.0 or
                 self.cooccurrence_decay < 0.0):
             raise ValueError("Decay rates must be non-negative.")
+        if not 0.0 <= self.gate_threshold <= 1.0:
+            raise ValueError("gate_threshold must lie in [0, 1].")
+        if self.gate_margin < 0:
+            raise ValueError("gate_margin cannot be negative.")
+        if not 0.0 <= self.stage_coupling_gamma <= 1.0:
+            raise ValueError("stage_coupling_gamma must lie in [0, 1].")
         if not 0.0 <= self.initial_label_threshold <= 1.0:
             raise ValueError("initial_label_threshold must lie in [0, 1].")
         if self.threshold_fbeta <= 0.0:
             raise ValueError("threshold_fbeta must be positive.")
+        if self.activation_learning_rate <= 0.0 or self.activation_l2 < 0.0:
+            raise ValueError("Invalid cluster-activation learning parameters.")
         if self.stage2_learning_rate <= 0.0 or self.stage2_l2 < 0.0:
             raise ValueError("Invalid stage-2 learning parameters.")
         if self.migration_learning_rate_boost < 1.0:
@@ -150,10 +181,23 @@ class TwoStageConfig:
             )
         if self.decision_mode not in {"threshold", "top_h"}:
             raise ValueError("decision_mode must be 'threshold' or 'top_h'.")
+        if self.activation_preprocessing not in {
+                "sparse_rms", "rms", "none"}:
+            raise ValueError(
+                "activation_preprocessing must be 'sparse_rms', 'rms', "
+                "or 'none'."
+            )
         if self.stage2_preprocessing not in {"sparse_rms", "rms", "none"}:
             raise ValueError(
                 "stage2_preprocessing must be 'sparse_rms', 'rms', or 'none'."
             )
+        if (self.activation_scaler_clip is not None and
+                self.activation_scaler_clip <= 0.0):
+            raise ValueError(
+                "activation_scaler_clip must be positive or None."
+            )
+        if self.activation_scaler_floor <= 0.0:
+            raise ValueError("activation_scaler_floor must be positive.")
         if (self.stage2_scaler_clip is not None and
                 self.stage2_scaler_clip <= 0.0):
             raise ValueError("stage2_scaler_clip must be positive or None.")
@@ -183,6 +227,7 @@ class PredictionTrace:
             "sample_index": int(self.sample_index),
             "partition_version": int(self.partition_version),
             "partition": tuple(tuple(cluster) for cluster in self.partition),
+            "activation_scores": self.stage1_scores.astype(float).tolist(),
             "stage1_scores": self.stage1_scores.astype(float).tolist(),
             "gated_clusters": tuple(self.gate.gated_clusters),
             "label_probabilities": self.label_probabilities.astype(float).tolist(),
@@ -208,14 +253,15 @@ def _json_safe(value):
 
 
 class TwoStageMLDynED:
-    """Streaming full-BR classifier with adaptive label partitions.
+    """Streaming two-stage classifier with adaptive label partitions.
 
     The familiar ``predict(x)`` then ``learn_one(x, y)`` workflow is
-    preserved. Feature micro-clusters and feature-space routing are absent:
-    every label is scored and trained for every stream row.
+    preserved. Online logistic models activate label clusters without using
+    feature micro-clusters; only activated clusters are scored, and only truly
+    active clusters train their binary-relevance label models.
     """
 
-    ARCHITECTURE_VERSION = "no_feature_clusters_v1"
+    ARCHITECTURE_VERSION = "no_feature_clusters_v2"
 
     def __init__(self, n_labels, config=None, stage2_factory=None,
                  stage2_drift_response=None, **overrides):
@@ -271,6 +317,16 @@ class TwoStageMLDynED:
         )
         initial_partition = self.partition_manager.partition
 
+        activation = OnlineClusterActivation(
+            n_labels=self.n_labels,
+            partition=initial_partition,
+            learning_rate=self.config.activation_learning_rate,
+            l2=self.config.activation_l2,
+            preprocessing=self.config.activation_preprocessing,
+            scaler_decay=self.config.activation_scaler_decay,
+            scaler_clip=self.config.activation_scaler_clip,
+            scaler_floor=self.config.activation_scaler_floor,
+        )
         stage2 = OnlineBinaryRelevance(
             n_labels=self.n_labels,
             learning_rate=self.config.stage2_learning_rate,
@@ -287,11 +343,17 @@ class TwoStageMLDynED:
             scaler_decay=self.config.stage2_scaler_decay,
             scaler_clip=self.config.stage2_scaler_clip,
             scaler_floor=self.config.stage2_scaler_floor,
-            conditional_training=False,
+            conditional_training=True,
         )
         self.model = TwoStageLabelClusterModel(
             n_labels=self.n_labels,
             partition=initial_partition,
+            gamma=self.config.stage_coupling_gamma,
+            gate_threshold=self.config.gate_threshold,
+            r_margin=self.config.gate_margin,
+            gate_decay=self.config.cooccurrence_decay,
+            delta=self.config.confidence,
+            activation=activation,
             stage2=stage2,
         )
 
@@ -319,7 +381,14 @@ class TwoStageMLDynED:
         self._event_history = deque(maxlen=self.config.event_history_size)
         self._metric_samples = 0
         self._true_label_count = 0
+        self._true_cluster_count = 0
         self._missed_labels = 0
+        self._activation_missed_labels = 0
+        self._br_missed_labels = 0
+        self._activation_missed_clusters = 0
+        self._false_positive_activated_clusters = 0
+        self._activators_scored = 0
+        self._activators_trained = 0
         self._labels_scored = 0
         self._labels_trained = 0
         self._training_samples_counted = 0
@@ -377,13 +446,25 @@ class TwoStageMLDynED:
     def predict_detailed(self, x):
         features = self._validate_features(x)
         result = self.model.score(features, self.partition)
+        eligible_labels = tuple(
+            label
+            for cluster_index in result.gate.gated_clusters
+            for label in self.partition[cluster_index]
+        )
         if self.config.decision_mode == "threshold":
             prediction = self.threshold_optimizer.predict(result.combined_scores)
+            eligible_mask = np.zeros(self.n_labels, dtype=bool)
+            eligible_mask[np.asarray(
+                eligible_labels, dtype=np.int64
+            )] = True
+            prediction = np.logical_and(
+                prediction.astype(bool), eligible_mask
+            ).astype(np.int32)
             decision_h = None
         else:
             prediction = self.top_h_tracker.predict(
                 result.combined_scores,
-                eligible_labels=tuple(range(self.n_labels)),
+                eligible_labels=eligible_labels,
             )
             decision_h = int(self.top_h_tracker.h)
         trace = PredictionTrace(
@@ -448,8 +529,23 @@ class TwoStageMLDynED:
         )
         self._metric_samples += 1
         self._true_label_count += len(details["true_labels"])
-        self._missed_labels += len(details["missed_labels"])
-        self._labels_scored += self.n_labels
+        self._true_cluster_count += len(details["true_active_clusters"])
+        self._missed_labels += len(details["false_negative_labels"])
+        self._activation_missed_labels += len(
+            details["activation_missed_labels"]
+        )
+        self._br_missed_labels += len(details["br_missed_labels"])
+        self._activation_missed_clusters += len(
+            details["activation_missed_clusters"]
+        )
+        self._false_positive_activated_clusters += len(
+            details["false_positive_activated_clusters"]
+        )
+        self._activators_scored += len(trace.stage1_scores)
+        self._labels_scored += sum(
+            len(trace.partition[index])
+            for index in trace.gate.gated_clusters
+        )
 
     @staticmethod
     def _event_summary(event):
@@ -476,10 +572,16 @@ class TwoStageMLDynED:
         self._nursery_labels = nursery
 
     def _handle_partition_event(self, event):
+        same_width = len(event.old_parts) == len(event.new_parts)
+        stable_majority = (
+            same_width
+            and 2 * len(event.preserved_cluster_ids) > len(event.new_parts)
+        )
         self.model.on_partition_change(
             event.old_parts,
             event.new_parts,
             moved_labels=event.conditioning_changed_labels,
+            preserve_gate_history=stable_majority,
         )
         self.partition_version += 1
         if self.config.decision_mode == "threshold":
@@ -525,6 +627,9 @@ class TwoStageMLDynED:
             self._record_prediction_diagnostics(trace, labels)
 
         training = self.model.train(features, labels, trace.partition)
+        self._activators_trained += int(
+            training["activation_model_update_count"]
+        )
         self._labels_trained += int(training["model_update_count"])
         self._training_samples_counted += 1
         if self.config.decision_mode == "threshold":
@@ -582,7 +687,14 @@ class TwoStageMLDynED:
         """Reset metric/compute counters without changing learned state."""
         self._metric_samples = 0
         self._true_label_count = 0
+        self._true_cluster_count = 0
         self._missed_labels = 0
+        self._activation_missed_labels = 0
+        self._br_missed_labels = 0
+        self._activation_missed_clusters = 0
+        self._false_positive_activated_clusters = 0
+        self._activators_scored = 0
+        self._activators_trained = 0
         self._labels_scored = 0
         self._labels_trained = 0
         self._training_samples_counted = 0
@@ -590,6 +702,7 @@ class TwoStageMLDynED:
 
     def diagnostics(self):
         label_denominator = max(1, self._true_label_count)
+        cluster_denominator = max(1, self._true_cluster_count)
         partition_diagnostics = self.partition_manager.diagnostics
         diagnostics = {
             "samples_seen": int(self.samples_seen),
@@ -608,10 +721,32 @@ class TwoStageMLDynED:
             "error_decomposition": {
                 "prequential_samples": int(self._metric_samples),
                 "true_labels": int(self._true_label_count),
+                "true_active_clusters": int(self._true_cluster_count),
                 "missed_labels": int(self._missed_labels),
+                "activation_missed_labels": int(
+                    self._activation_missed_labels
+                ),
+                "br_missed_labels": int(self._br_missed_labels),
+                "activation_missed_clusters": int(
+                    self._activation_missed_clusters
+                ),
+                "false_positive_activated_clusters": int(
+                    self._false_positive_activated_clusters
+                ),
                 "label_miss_rate": self._missed_labels / label_denominator,
+                "activation_label_miss_rate": (
+                    self._activation_missed_labels / label_denominator
+                ),
+                "br_label_miss_rate": (
+                    self._br_missed_labels / label_denominator
+                ),
+                "activation_cluster_miss_rate": (
+                    self._activation_missed_clusters / cluster_denominator
+                ),
             },
             "compute": {
+                "activators_scored": int(self._activators_scored),
+                "activators_trained": int(self._activators_trained),
                 "labels_scored": int(self._labels_scored),
                 "labels_trained": int(self._labels_trained),
                 "flat_scoring_equivalent": int(
@@ -672,19 +807,28 @@ class TwoStageMLDynED:
         if (getattr(model, "architecture_version", None) !=
                 cls.ARCHITECTURE_VERSION):
             raise ValueError(
-                "Legacy feature-micro-cluster checkpoints are incompatible "
-                "with the no-feature-clusters architecture."
+                "Legacy feature-micro-cluster checkpoints and ungated "
+                "checkpoints are incompatible with this "
+                "no-feature-clusters architecture."
             )
-        if hasattr(model.model, "stage1"):
+        stage1 = getattr(model.model, "stage1", None)
+        activation = getattr(model.model, "activation", None)
+        if stage1 is not None and stage1 is not activation:
             raise ValueError(
                 "Checkpoint contains feature-cluster state and is not a "
                 "no-feature-clusters checkpoint."
             )
-        stage2 = model.model.stage2
-        if getattr(stage2, "conditional_training", True):
+        if not isinstance(
+                activation,
+                OnlineClusterActivation):
             raise ValueError(
-                "Checkpoint contains conditional stage-2 learners and is not "
-                "a no-feature-clusters checkpoint."
+                "Checkpoint has no online label-cluster activation state."
+            )
+        stage2 = model.model.stage2
+        if not getattr(stage2, "conditional_training", False):
+            raise ValueError(
+                "Checkpoint contains unconditional stage-2 learners and is "
+                "not a selective label-cluster checkpoint."
             )
         if stage2_drift_response is not None:
             model.model.stage2.drift_response = stage2_drift_response

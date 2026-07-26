@@ -173,21 +173,46 @@ def experiment_variant(config):
         partition = "cohesion-only"
     else:
         partition = "triggers-disabled"
-    decision = config.decision_mode.replace("_", "-")
-    stage2_mode = config.stage2_preprocessing
-    if stage2_mode in {"sparse_rms", "rms"}:
+    def preprocessing_variant(mode, decay, floor, clip_value):
+        if mode not in {"sparse_rms", "rms"}:
+            return mode.replace("_", "-")
         clip = (
-            "none" if config.stage2_scaler_clip is None
-            else "%g" % config.stage2_scaler_clip
+            "none" if clip_value is None
+            else "%g" % clip_value
         )
-        stage2_mode = "%s-d%g-floor%g-clip%s" % (
-            stage2_mode.replace("_", "-"),
-            config.stage2_scaler_decay,
-            config.stage2_scaler_floor,
+        return "%s-d%g-floor%g-clip%s" % (
+            mode.replace("_", "-"),
+            decay,
+            floor,
             clip,
         )
-    return "no-feature-clusters_%s_%s_stage2-%s" % (
-        partition, decision, stage2_mode
+
+    decision = config.decision_mode.replace("_", "-")
+    activation_mode = preprocessing_variant(
+        config.activation_preprocessing,
+        config.activation_scaler_decay,
+        config.activation_scaler_floor,
+        config.activation_scaler_clip,
+    )
+    stage2_mode = preprocessing_variant(
+        config.stage2_preprocessing,
+        config.stage2_scaler_decay,
+        config.stage2_scaler_floor,
+        config.stage2_scaler_clip,
+    )
+    return (
+        "no-feature-clusters_%s_logistic-activation-threshold-%g-margin-%d_"
+        "gamma-%g_%s_activator-lr%g-l2%g-%s_stage2-%s"
+    ) % (
+        partition,
+        config.gate_threshold,
+        config.gate_margin,
+        config.stage_coupling_gamma,
+        decision,
+        config.activation_learning_rate,
+        config.activation_l2,
+        activation_mode,
+        stage2_mode,
     )
 
 
@@ -295,7 +320,27 @@ def run_experiment_realdata(
         compute = diagnostics["compute"]
         result.update({
             "label_miss_rate": error["label_miss_rate"],
+            "activation_cluster_miss_rate": error[
+                "activation_cluster_miss_rate"
+            ],
+            "activation_label_miss_rate": error[
+                "activation_label_miss_rate"
+            ],
+            "br_label_miss_rate": error["br_label_miss_rate"],
+            "activation_missed_clusters": error[
+                "activation_missed_clusters"
+            ],
+            "activation_missed_labels": error[
+                "activation_missed_labels"
+            ],
+            "br_missed_labels": error["br_missed_labels"],
+            "false_negative_labels": error["missed_labels"],
+            "false_positive_activated_clusters": error[
+                "false_positive_activated_clusters"
+            ],
             "feature_microclusters_enabled": False,
+            "activators_scored": compute["activators_scored"],
+            "activators_trained": compute["activators_trained"],
             "labels_scored": compute["labels_scored"],
             "labels_trained": compute["labels_trained"],
             "scoring_fraction_of_flat": safe_divide(
@@ -304,6 +349,21 @@ def run_experiment_realdata(
             "training_fraction_of_flat": safe_divide(
                 compute["labels_trained"], compute["flat_training_equivalent"]
             ).item(),
+            "final_gamma": model.config.stage_coupling_gamma,
+            "activation_threshold": model.config.gate_threshold,
+            "activation_margin": model.config.gate_margin,
+            "activation_learning_rate": (
+                model.config.activation_learning_rate
+            ),
+            "activation_l2": model.config.activation_l2,
+            "activation_preprocessing": (
+                model.config.activation_preprocessing
+            ),
+            "activation_scaler_decay": (
+                model.config.activation_scaler_decay
+            ),
+            "activation_scaler_clip": model.config.activation_scaler_clip,
+            "activation_scaler_floor": model.config.activation_scaler_floor,
             "stage2_preprocessing": model.config.stage2_preprocessing,
             "stage2_scaler_decay": model.config.stage2_scaler_decay,
             "stage2_scaler_clip": model.config.stage2_scaler_clip,
@@ -358,6 +418,29 @@ def parse_args(argv=None):
     parser.add_argument(
         "--model", choices=("two-stage", "legacy"), default="two-stage"
     )
+    parser.add_argument(
+        "--activation-learning-rate", type=float, default=0.05,
+        help="Learning rate for each label-cluster activation model.",
+    )
+    parser.add_argument(
+        "--activation-l2", type=float, default=0.0,
+        help="L2 regularization for label-cluster activation models.",
+    )
+    parser.add_argument(
+        "--activation-preprocessing",
+        choices=("sparse-rms", "rms", "none"),
+        default="sparse-rms",
+        help=(
+            "Cluster-activation feature input: modal sparse-safe RMS "
+            "scaling (default), plain RMS, or raw features."
+        ),
+    )
+    parser.add_argument("--activation-scaler-decay", type=float, default=0.0)
+    parser.add_argument("--activation-scaler-floor", type=float, default=0.01)
+    parser.add_argument("--activation-scaler-clip", type=float, default=10.0)
+    parser.add_argument("--activation-threshold", type=float, default=0.05)
+    parser.add_argument("--activation-margin", type=int, default=1)
+    parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument(
         "--stage2-preprocessing",
         choices=("sparse-rms", "rms", "none"),
@@ -429,6 +512,17 @@ def main(argv=None):
         return
 
     config = TwoStageConfig(
+        activation_learning_rate=args.activation_learning_rate,
+        activation_l2=args.activation_l2,
+        activation_preprocessing=(
+            args.activation_preprocessing.replace("-", "_")
+        ),
+        activation_scaler_decay=args.activation_scaler_decay,
+        activation_scaler_floor=args.activation_scaler_floor,
+        activation_scaler_clip=args.activation_scaler_clip,
+        gate_threshold=args.activation_threshold,
+        gate_margin=args.activation_margin,
+        stage_coupling_gamma=args.gamma,
         stage2_preprocessing=args.stage2_preprocessing.replace("-", "_"),
         stage2_scaler_decay=args.stage2_scaler_decay,
         stage2_scaler_floor=args.stage2_scaler_floor,

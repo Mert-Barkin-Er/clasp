@@ -1,10 +1,11 @@
 """Online predictors used by the adaptive label-partition model.
 
-The active ``TwoStageLabelClusterModel`` performs ungated, unconditional
-binary relevance: every label is scored and trained on every row. The legacy
-``Stage1MicroClusterPredictor`` symbol is retained only so trusted historical
-pickles can be decoded and rejected with an explicit architecture error; the
-active model never constructs or calls it.
+The active ``TwoStageLabelClusterModel`` uses one online logistic activator
+per label cluster, then scores only the conditional binary-relevance models
+inside the activated clusters. The legacy ``Stage1MicroClusterPredictor``
+symbol is retained only so trusted historical pickles can be decoded and
+rejected with an explicit architecture error; the active model never
+constructs or calls it.
 
 All public prediction methods are read-only. Labels are zero-based.
 """
@@ -1223,6 +1224,218 @@ class OnlineLogisticRegression:
         )
 
 
+class OnlineClusterActivation:
+    """Online logistic meta-label models for the current label partition.
+
+    Each label cluster has one binary activator trained on every stream row.
+    Its target is one exactly when any label in that cluster is positive.
+    Feature preprocessing is shared across activators and is independent from
+    the conditional label learners.
+    """
+
+    def __init__(
+            self, n_labels: int,
+            partition: Optional[Sequence[Sequence[int]]] = None,
+            n_features: Optional[int] = None,
+            learning_rate: float = 0.05,
+            l2: float = 0.0,
+            preprocessing: str = "sparse_rms",
+            scaler_decay: float = 0.0,
+            scaler_clip: Optional[float] = 10.0,
+            scaler_floor: float = 0.01) -> None:
+        n_labels = _strict_integer(n_labels, "n_labels")
+        if n_labels < 1:
+            raise ValueError("n_labels must be positive")
+        if preprocessing not in {"none", "rms", "sparse_rms"}:
+            raise ValueError(
+                "preprocessing must be 'none', 'rms', or 'sparse_rms'"
+            )
+        self.n_labels = int(n_labels)
+        self.n_features = (
+            None if n_features is None
+            else _strict_integer(n_features, "n_features")
+        )
+        if self.n_features is not None and self.n_features < 0:
+            raise ValueError("n_features must be non-negative or None")
+        self.learning_rate = float(learning_rate)
+        self.l2 = float(l2)
+        # Validate learner hyperparameters before building any state.
+        OnlineLogisticRegression(
+            n_features=self.n_features,
+            learning_rate=self.learning_rate,
+            l2=self.l2,
+        )
+        self.preprocessing = str(preprocessing)
+        scaler_class = (
+            OnlineSparseRMSScaler
+            if self.preprocessing == "sparse_rms"
+            else OnlineRMSScaler
+        )
+        self.feature_scaler = (
+            scaler_class(
+                n_features=self.n_features,
+                decay_rate=scaler_decay,
+                scale_floor=scaler_floor,
+                clip_value=scaler_clip,
+            )
+            if self.preprocessing != "none" else None
+        )
+        self.partition = normalize_partition(
+            (
+                (tuple(range(self.n_labels)),)
+                if partition is None else partition
+            ),
+            self.n_labels,
+        )
+        self.models = [self._new_model() for _cluster in self.partition]
+        self.n_training_samples = 0
+        self.total_model_updates = 0
+        self.partition_changes = 0
+        self.carried_model_count = 0
+        self.reset_model_count = 0
+
+    def _new_model(self) -> OnlineLogisticRegression:
+        return OnlineLogisticRegression(
+            n_features=self.n_features,
+            learning_rate=self.learning_rate,
+            l2=self.l2,
+        )
+
+    def _validated_partition(
+            self, partition: Sequence[Sequence[int]]) -> Partition:
+        normalized = normalize_partition(partition, self.n_labels)
+        if normalized != self.partition:
+            raise ValueError(
+                "partition differs from activation state; "
+                "call on_partition_change first"
+            )
+        return normalized
+
+    def transform_features(self, x: Sequence[float]) -> np.ndarray:
+        vector = _as_feature_vector(x, self.n_features)
+        if self.feature_scaler is None:
+            return vector.copy()
+        return self.feature_scaler.transform(vector)
+
+    @staticmethod
+    def _probability(model: Any, x: np.ndarray) -> float:
+        value = np.asarray(model.predict_proba(x), dtype=np.float64)
+        if value.ndim == 0:
+            probability = float(value)
+        else:
+            flat = value.ravel()
+            if flat.size == 0:
+                raise ValueError("activation model returned an empty probability")
+            probability = float(flat[-1])
+        if not np.isfinite(probability):
+            raise ValueError("activation model returned a non-finite probability")
+        return float(np.clip(probability, 0.0, 1.0))
+
+    def predict_scores(
+            self, x: Sequence[float],
+            partition: Sequence[Sequence[int]]) -> np.ndarray:
+        """Return read-only cluster-activation probabilities."""
+        normalized = self._validated_partition(partition)
+        if len(normalized) == 1:
+            # The flat partition is the exact full-BR anchor.
+            _as_feature_vector(x, self.n_features)
+            return np.ones(1, dtype=np.float64)
+        vector = self.transform_features(x)
+        return np.asarray(
+            [self._probability(model, vector) for model in self.models],
+            dtype=np.float64,
+        )
+
+    def train(
+            self, x: Sequence[float], y: Iterable[int],
+            partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
+        """Train every cluster activator on the revealed meta-label vector."""
+        normalized = self._validated_partition(partition)
+        raw = _as_feature_vector(x, self.n_features)
+        if self.n_features is None:
+            self.n_features = int(raw.size)
+        vector = self.transform_features(raw)
+        targets = meta_label_vector(y, normalized, self.n_labels)
+        for model, target in zip(self.models, targets):
+            model.partial_fit(vector, int(target))
+        timestamp = self.n_training_samples + 1
+        if self.feature_scaler is not None:
+            self.feature_scaler.update(raw, timestamp)
+        self.n_training_samples = timestamp
+        self.total_model_updates += len(self.models)
+        return {
+            "timestamp": int(timestamp),
+            "active_clusters": tuple(
+                int(index) for index in np.flatnonzero(targets)
+            ),
+            "targets": targets,
+            "updated_clusters": tuple(range(len(self.models))),
+            "model_update_count": len(self.models),
+        }
+
+    partial_fit = train
+
+    def on_partition_change(
+            self, old_partition: Sequence[Sequence[int]],
+            new_partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
+        """Carry exact cluster models and reset activators whose target changed."""
+        old_normalized = normalize_partition(old_partition, self.n_labels)
+        new_normalized = normalize_partition(new_partition, self.n_labels)
+        if old_normalized != self.partition:
+            raise ValueError("old_partition does not match activation state")
+        old_models = {
+            cluster: model
+            for cluster, model in zip(old_normalized, self.models)
+        }
+        new_models = []
+        carried = []
+        reset = []
+        for index, cluster in enumerate(new_normalized):
+            model = old_models.get(cluster)
+            if model is None:
+                model = self._new_model()
+                reset.append(index)
+            else:
+                carried.append(index)
+            new_models.append(model)
+        self.partition = new_normalized
+        self.models = new_models
+        self.partition_changes += 1
+        self.carried_model_count += len(carried)
+        self.reset_model_count += len(reset)
+        return {
+            "carried_clusters": tuple(carried),
+            "reset_clusters": tuple(reset),
+        }
+
+    def diagnostics(self) -> Dict[str, Any]:
+        return {
+            "kind": "online_logistic_cluster_activation",
+            "partition": self.partition,
+            "n_training_samples": int(self.n_training_samples),
+            "total_model_updates": int(self.total_model_updates),
+            "partition_changes": int(self.partition_changes),
+            "carried_model_count": int(self.carried_model_count),
+            "reset_model_count": int(self.reset_model_count),
+            "per_cluster_update_counts": np.asarray(
+                [int(getattr(model, "n_updates", 0))
+                 for model in self.models],
+                dtype=np.int64,
+            ),
+            "per_cluster_positive_counts": np.asarray(
+                [int(getattr(model, "positive_updates", 0))
+                 for model in self.models],
+                dtype=np.int64,
+            ),
+            "preprocessing": self.preprocessing,
+            "feature_scaler": (
+                None
+                if self.feature_scaler is None
+                else self.feature_scaler.diagnostics()
+            ),
+        }
+
+
 class OnlineBinaryRelevance:
     """Portable per-label online models with optional conditional training."""
 
@@ -1510,73 +1723,95 @@ class TwoStagePrediction:
     label_probabilities: np.ndarray
     combined_scores: np.ndarray
 
+    @property
+    def activation_scores(self) -> np.ndarray:
+        """Semantic alias for the legacy ``stage1_scores`` field name."""
+        return self.stage1_scores
+
 
 class TwoStageLabelClusterModel:
-    """Ungated full-BR model with adaptive label-partition migration hooks.
+    """Activate label clusters, then score only their conditional BR models.
 
-    ``stage1_scores`` and ``gate`` remain in prediction results as a stable
-    compatibility shape. They are constant all-one/all-cluster values and are
-    never backed by feature micro-clusters.
+    Label partitions are supplied by the independent label-clustering layer.
+    This model never creates or queries feature micro-clusters: one online
+    logistic meta-label learner estimates whether each current label cluster
+    is active, and the gate limits binary-relevance scoring to those clusters.
     """
 
     def __init__(
             self, n_labels: int,
             partition: Optional[Sequence[Sequence[int]]] = None,
             n_features: Optional[int] = None,
+            gamma: float = 1.0,
+            gate_threshold: float = 0.05,
+            r_margin: int = 1,
+            gate_decay: float = 0.001,
+            delta: float = 0.05,
+            activation: Optional[OnlineClusterActivation] = None,
             stage2: Optional[OnlineBinaryRelevance] = None,
+            activation_kwargs: Optional[Dict[str, Any]] = None,
             stage2_kwargs: Optional[Dict[str, Any]] = None) -> None:
         n_labels = _strict_integer(n_labels, "n_labels")
         if n_labels < 1:
             raise ValueError("n_labels must be positive")
+        if not 0.0 <= float(gamma) <= 1.0:
+            raise ValueError("gamma must lie in [0, 1]")
         self.n_labels = int(n_labels)
-        self.n_features = None if n_features is None else int(n_features)
-        normalized = (None if partition is None else
-                      normalize_partition(partition, self.n_labels))
+        self.n_features = (
+            None if n_features is None
+            else _strict_integer(n_features, "n_features")
+        )
+        if self.n_features is not None and self.n_features < 0:
+            raise ValueError("n_features must be non-negative or None")
+        normalized = normalize_partition(
+            (
+                (tuple(range(self.n_labels)),)
+                if partition is None else partition
+            ),
+            self.n_labels,
+        )
+        if activation is None:
+            activation = OnlineClusterActivation(
+                self.n_labels,
+                partition=normalized,
+                n_features=self.n_features,
+                **dict(activation_kwargs or {}),
+            )
+        if activation.n_labels != self.n_labels:
+            raise ValueError("activation must use the same n_labels")
+        if activation.partition != normalized:
+            raise ValueError("activation must use the current partition")
         if stage2 is None:
             kwargs2 = dict(stage2_kwargs or {})
-            kwargs2["conditional_training"] = False
+            kwargs2["conditional_training"] = True
             stage2 = OnlineBinaryRelevance(
                 self.n_labels, n_features=self.n_features, **kwargs2
             )
         if stage2.n_labels != self.n_labels:
             raise ValueError("stage2 must use the same n_labels")
-        if getattr(stage2, "conditional_training", True):
+        if not getattr(stage2, "conditional_training", True):
             raise ValueError(
-                "stage2 must use unconditional training when feature "
-                "micro-clusters are disabled"
+                "stage2 must use conditional training for selective "
+                "label-cluster activation"
             )
+        self.activation = activation
+        self.stage1 = activation
         self.stage2 = stage2
         self.partition = normalized
-        self.stage2_input_source = "raw"
-
-    def _all_cluster_gate(self, n_clusters: int) -> GateSelection:
-        indices = tuple(range(int(n_clusters)))
-        return GateSelection(
-            gated_clusters=indices,
-            threshold_clusters=indices,
-            top_r_clusters=indices,
-            r=int(n_clusters),
-            threshold=0.0,
-            cardinality_mean=float(n_clusters),
-            cardinality_bound=0.0,
-            effective_sample_size=float(self.stage2.n_training_samples),
+        self.gamma = float(gamma)
+        self.gate_tracker = GateWidthTracker(
+            threshold=gate_threshold,
+            r_margin=r_margin,
+            decay_rate=gate_decay,
+            delta=delta,
         )
+        self.stage2_input_source = "raw"
+        self.last_activation_partition_change = None
 
     def _read_partition(self,
                         partition: Sequence[Sequence[int]]) -> Partition:
         normalized = normalize_partition(partition, self.n_labels)
-        if self.partition is not None and normalized != self.partition:
-            raise ValueError(
-                "partition differs from model state; call on_partition_change first"
-            )
-        return normalized
-
-    def _train_partition(self,
-                         partition: Sequence[Sequence[int]]) -> Partition:
-        normalized = normalize_partition(partition, self.n_labels)
-        if self.partition is None:
-            self.partition = normalized
-        elif normalized != self.partition:
+        if normalized != self.partition:
             raise ValueError(
                 "partition differs from model state; call on_partition_change first"
             )
@@ -1584,17 +1819,26 @@ class TwoStageLabelClusterModel:
 
     def score(self, x: Sequence[float],
               partition: Sequence[Sequence[int]]) -> TwoStagePrediction:
-        """Score every label without feature clustering, gating, or damping."""
+        """Activate clusters and score only labels inside the selected gate."""
         normalized = self._read_partition(partition)
         raw = _as_feature_vector(x, self.n_features)
-        stage1_scores = np.ones(len(normalized), dtype=np.float64)
-        gate = self._all_cluster_gate(len(normalized))
-        probabilities = self.stage2.predict_proba(raw)
+        activation_scores = self.activation.predict_scores(raw, normalized)
+        gate = self.gate_tracker.select(activation_scores)
+        probabilities = self.stage2.score_gated(
+            raw, normalized, gate.gated_clusters
+        )
+        combined = combine_two_stage_scores(
+            activation_scores,
+            probabilities,
+            normalized,
+            gate.gated_clusters,
+            gamma=self.gamma,
+        )
         return TwoStagePrediction(
-            stage1_scores=stage1_scores,
+            stage1_scores=activation_scores,
             gate=gate,
             label_probabilities=probabilities,
-            combined_scores=probabilities.copy(),
+            combined_scores=combined,
         )
 
     def predict_scores(self, x: Sequence[float],
@@ -1625,21 +1869,46 @@ class TwoStageLabelClusterModel:
             )
         if threshold_array.shape != (self.n_labels,):
             raise ValueError("thresholds must be scalar or length n_labels")
-        return (self.predict_scores(x, partition) >= threshold_array).astype(
-            np.int32
-        )
+        result = self.score(x, partition)
+        prediction = result.combined_scores >= threshold_array
+        # A zero threshold must not turn deliberately unscored labels positive.
+        eligible = np.zeros(self.n_labels, dtype=bool)
+        normalized = self._read_partition(partition)
+        for cluster_index in result.gate.gated_clusters:
+            labels = np.asarray(
+                normalized[cluster_index], dtype=np.int64
+            )
+            eligible[labels] = True
+        return np.logical_and(prediction, eligible).astype(np.int32)
 
     def train(self, x: Sequence[float], y: Iterable[int],
               partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
-        """Train every binary label learner once in stream order."""
-        normalized = self._train_partition(partition)
-        stage2_update = self.stage2.train(x, y, normalized)
+        """Train all activators and BR learners in true-active clusters."""
+        normalized = self._read_partition(partition)
+        # Normalize once so one-shot iterables cannot be consumed by the
+        # activation layer before the conditional BR layer sees them.
+        labels = positive_label_mask(y, self.n_labels)
+        activation_update = self.activation.train(x, labels, normalized)
+        stage2_update = self.stage2.train(x, labels, normalized)
+        active_clusters = activation_update["active_clusters"]
+        gate_r = self.gate_tracker.update(
+            len(active_clusters),
+            len(normalized),
+            activation_update["timestamp"],
+        )
         return {
-            "timestamp": int(self.stage2.n_training_samples),
-            "active_clusters": stage2_update["active_clusters"],
+            "timestamp": int(activation_update["timestamp"]),
+            "active_clusters": active_clusters,
+            "activation_targets": activation_update["targets"],
+            "updated_activation_clusters": (
+                activation_update["updated_clusters"]
+            ),
             "updated_labels": stage2_update["updated_labels"],
             "model_update_count": stage2_update["model_update_count"],
-            "gate_r": len(normalized),
+            "activation_model_update_count": (
+                activation_update["model_update_count"]
+            ),
+            "gate_r": gate_r,
         }
 
     partial_fit = train
@@ -1649,15 +1918,32 @@ class TwoStageLabelClusterModel:
             new_partition: Sequence[Sequence[int]],
             moved_labels: Optional[Iterable[int]] = None,
             preserve_gate_history: bool = False) -> Tuple[int, ...]:
-        del preserve_gate_history
         old_normalized = normalize_partition(old_partition, self.n_labels)
         new_normalized = normalize_partition(new_partition, self.n_labels)
-        if self.partition is not None and old_normalized != self.partition:
+        if old_normalized != self.partition:
             raise ValueError("old_partition does not match model state")
-        self.partition = new_normalized
+        if moved_labels is not None:
+            moved_labels = tuple(sorted(set(
+                _strict_integer(label, "moved label")
+                for label in moved_labels
+            )))
+            for label in moved_labels:
+                if label < 0 or label >= self.n_labels:
+                    raise ValueError(
+                        "moved label %d is out of range" % label
+                    )
+        activation_change = self.activation.on_partition_change(
+            old_normalized, new_normalized
+        )
         moved = self.stage2.on_partition_change(
             old_normalized, new_normalized, moved_labels
         )
+        self.partition = new_normalized
+        if preserve_gate_history:
+            self.gate_tracker.on_partition_change(len(new_normalized))
+        else:
+            self.gate_tracker.reset(len(new_normalized))
+        self.last_activation_partition_change = activation_change
         return moved
 
     def error_diagnostics(
@@ -1665,7 +1951,7 @@ class TwoStageLabelClusterModel:
             result: TwoStagePrediction,
             thresholds: Optional[Sequence[float]] = None,
             prediction: Optional[Sequence[int]] = None) -> Dict[str, Any]:
-        """Report decision misses for the ungated full-label prediction."""
+        """Decompose false negatives into activation and BR decision misses."""
         normalized = self._read_partition(partition)
         positives = positive_label_mask(y, self.n_labels)
         true_labels = tuple(int(label) for label in np.flatnonzero(positives))
@@ -1674,14 +1960,38 @@ class TwoStageLabelClusterModel:
             for cluster_index, cluster in enumerate(normalized)
             if np.any(positives[np.asarray(cluster, dtype=np.int64)])
         )
+        activated_clusters = tuple(result.gate.gated_clusters)
+        activated_set = set(activated_clusters)
+        true_cluster_set = set(true_clusters)
+        activation_missed_clusters = tuple(
+            index for index in true_clusters if index not in activated_set
+        )
+        false_positive_activated_clusters = tuple(
+            index for index in activated_clusters
+            if index not in true_cluster_set
+        )
+        membership = label_to_cluster(normalized, self.n_labels)
+        activation_missed_labels = tuple(
+            label for label in true_labels
+            if int(membership[label]) not in activated_set
+        )
+        scored_labels = tuple(
+            label
+            for cluster_index in activated_clusters
+            for label in normalized[cluster_index]
+        )
 
         if prediction is not None and thresholds is not None:
             raise ValueError("supply prediction or thresholds, not both")
-        missed_labels = ()  # type: Tuple[int, ...]
+        br_missed_labels = ()  # type: Tuple[int, ...]
         if prediction is not None:
             prediction_mask = positive_label_mask(prediction, self.n_labels)
-            missed_labels = tuple(
-                label for label in true_labels if not prediction_mask[label]
+            br_missed_labels = tuple(
+                label for label in true_labels
+                if (
+                    int(membership[label]) in activated_set
+                    and not prediction_mask[label]
+                )
             )
         elif thresholds is not None:
             threshold_array = np.asarray(thresholds, dtype=np.float64)
@@ -1691,39 +2001,65 @@ class TwoStageLabelClusterModel:
                 )
             if threshold_array.shape != (self.n_labels,):
                 raise ValueError("thresholds must be scalar or length n_labels")
-            missed_labels = tuple(
+            br_missed_labels = tuple(
                 label for label in true_labels
-                if result.combined_scores[label] < threshold_array[label]
+                if (
+                    int(membership[label]) in activated_set
+                    and result.combined_scores[label] <
+                    threshold_array[label]
+                )
             )
 
+        false_negative_labels = tuple(sorted(
+            set(activation_missed_labels).union(br_missed_labels)
+        ))
         denominator_labels = max(1, len(true_labels))
+        denominator_clusters = max(1, len(true_clusters))
         return {
             "true_labels": true_labels,
-            "false_negative_labels": missed_labels,
+            "false_negative_labels": false_negative_labels,
             "true_active_clusters": true_clusters,
-            "scored_labels": tuple(range(self.n_labels)),
-            "missed_labels": missed_labels,
+            "activated_clusters": activated_clusters,
+            "scored_labels": scored_labels,
+            "activation_missed_clusters": activation_missed_clusters,
+            "activation_missed_labels": activation_missed_labels,
+            "br_missed_labels": br_missed_labels,
+            "false_positive_activated_clusters": (
+                false_positive_activated_clusters
+            ),
             "decision_evaluated": (
                 thresholds is not None or prediction is not None
             ),
-            "label_miss_rate": len(missed_labels) / denominator_labels,
+            "activation_cluster_miss_rate": (
+                len(activation_missed_clusters) / denominator_clusters
+            ),
+            "activation_label_miss_rate": (
+                len(activation_missed_labels) / denominator_labels
+            ),
+            "br_label_miss_rate": (
+                len(br_missed_labels) / denominator_labels
+            ),
+            "missed_labels": false_negative_labels,
+            "label_miss_rate": (
+                len(false_negative_labels) / denominator_labels
+            ),
         }
 
     def diagnostics(self) -> Dict[str, Any]:
-        n_clusters = 0 if self.partition is None else len(self.partition)
+        n_clusters = len(self.partition)
+        activation_diagnostics = self.activation.diagnostics()
         return {
             "partition": self.partition,
             "feature_microclusters_enabled": False,
             "stage2_input_source": "raw",
-            "stage1": {
-                "enabled": False,
-                "kind": "none",
-            },
+            "gamma": self.gamma,
+            "activation": activation_diagnostics,
+            "stage1": activation_diagnostics,
             "stage2": self.stage2.diagnostics(),
-            "gate": {
-                "mode": "all_clusters",
-                "r": n_clusters,
-            },
+            "gate": self.gate_tracker.diagnostics(n_clusters),
+            "last_activation_partition_change": (
+                self.last_activation_partition_change
+            ),
         }
 
 
@@ -1732,6 +2068,7 @@ __all__ = [
     "GateSelection",
     "GateWidthTracker",
     "OnlineBinaryRelevance",
+    "OnlineClusterActivation",
     "OnlineFeatureStandardizer",
     "OnlineLogisticRegression",
     "OnlineRMSScaler",
