@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
-from DynED import MLDynED, TwoStageConfig, TwoStageMLDynED
+from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
@@ -220,7 +220,6 @@ def run_experiment_realdata(
     arff_path,
     dataset_name,
     show_progress=True,
-    model_kind="two-stage",
     config=None,
     injected_drift_sample=None,
 ):
@@ -232,8 +231,6 @@ def run_experiment_realdata(
     schema = inspect_arff_schema(arff_path)
     n_labels = schema.n_labels
     n_features = schema.n_features
-    if model_kind not in {"two-stage", "legacy"}:
-        raise ValueError("model_kind must be 'two-stage' or 'legacy'")
     if injected_drift_sample is not None:
         numeric_drift_sample = float(injected_drift_sample)
         if (not np.isfinite(numeric_drift_sample) or
@@ -249,18 +246,13 @@ def run_experiment_realdata(
         config = TwoStageConfig(**config)
 
     np.random.seed(42)
-    if model_kind == "two-stage":
-        model = TwoStageMLDynED(
-            n_labels=n_labels, config=config, random_state=42
-        )
-        if injected_drift_sample is not None:
-            model.watch_trigger_fires_from(injected_drift_sample)
-        model_name = "TwoStageMLDynED"
-        variant = experiment_variant(model.config)
-    else:
-        model = MLDynED(n_labels=n_labels)
-        model_name = "MLDynED"
-        variant = "legacy-flat-ensemble"
+    model = TwoStageMLDynED(
+        n_labels=n_labels, config=config, random_state=42
+    )
+    if injected_drift_sample is not None:
+        model.watch_trigger_fires_from(injected_drift_sample)
+    model_name = "TwoStageMLDynED"
+    variant = experiment_variant(model.config)
 
     print("   Protocol: full-stream test-then-train")
     print("   Features: %d, Labels: %d" % (n_features, n_labels))
@@ -272,19 +264,13 @@ def run_experiment_realdata(
         disable=not show_progress,
     )
     for x, y_true in rows:
-        if model_kind == "two-stage":
-            trace = model.predict_detailed(x)
-            y_pred = trace.prediction
-            scores = trace.combined_scores
-            metric_tracker.update(y_true, y_pred, scores)
-            model.learn_one(
-                x, y_true, y_pred=y_pred, prediction_trace=trace
-            )
-        else:
-            y_pred = np.asarray(model.predict(x), dtype=np.int8)
-            scores = model.last_prediction_scores.copy()
-            metric_tracker.update(y_true, y_pred, scores)
-            model.learn_one(x, y_true, y_pred=y_pred)
+        trace = model.predict_detailed(x)
+        y_pred = trace.prediction
+        scores = trace.combined_scores
+        metric_tracker.update(y_true, y_pred, scores)
+        model.learn_one(
+            x, y_true, y_pred=y_pred, prediction_trace=trace
+        )
 
     metrics = metric_tracker.compute()
     n_total = metrics.pop("n_samples")
@@ -314,81 +300,68 @@ def run_experiment_realdata(
         "n_labels": n_labels,
     }
     result.update(metrics)
-    if model_kind == "two-stage":
-        diagnostics = model.diagnostics()
-        error = diagnostics["error_decomposition"]
-        compute = diagnostics["compute"]
-        result.update({
-            "label_miss_rate": error["label_miss_rate"],
-            "activation_cluster_miss_rate": error[
-                "activation_cluster_miss_rate"
-            ],
-            "activation_label_miss_rate": error[
-                "activation_label_miss_rate"
-            ],
-            "br_label_miss_rate": error["br_label_miss_rate"],
-            "activation_missed_clusters": error[
-                "activation_missed_clusters"
-            ],
-            "activation_missed_labels": error[
-                "activation_missed_labels"
-            ],
-            "br_missed_labels": error["br_missed_labels"],
-            "false_negative_labels": error["missed_labels"],
-            "false_positive_activated_clusters": error[
-                "false_positive_activated_clusters"
-            ],
-            "feature_microclusters_enabled": False,
-            "activators_scored": compute["activators_scored"],
-            "activators_trained": compute["activators_trained"],
-            "labels_scored": compute["labels_scored"],
-            "labels_trained": compute["labels_trained"],
-            "scoring_fraction_of_flat": safe_divide(
-                compute["labels_scored"], compute["flat_scoring_equivalent"]
-            ).item(),
-            "training_fraction_of_flat": safe_divide(
-                compute["labels_trained"], compute["flat_training_equivalent"]
-            ).item(),
-            "final_gamma": model.config.stage_coupling_gamma,
-            "activation_threshold": model.config.gate_threshold,
-            "activation_margin": model.config.gate_margin,
-            "activation_learning_rate": (
-                model.config.activation_learning_rate
-            ),
-            "activation_l2": model.config.activation_l2,
-            "activation_preprocessing": (
-                model.config.activation_preprocessing
-            ),
-            "activation_scaler_decay": (
-                model.config.activation_scaler_decay
-            ),
-            "activation_scaler_clip": model.config.activation_scaler_clip,
-            "activation_scaler_floor": model.config.activation_scaler_floor,
-            "stage2_preprocessing": model.config.stage2_preprocessing,
-            "stage2_scaler_decay": model.config.stage2_scaler_decay,
-            "stage2_scaler_clip": model.config.stage2_scaler_clip,
-            "stage2_scaler_floor": model.config.stage2_scaler_floor,
-            "decision_mode": model.config.decision_mode,
-            "final_top_h": diagnostics["decision"]["top_h"]["h"],
-            "partition_mode": model.config.partition_mode,
-            "random_label_clusters": model.config.random_label_clusters,
-            "global_trigger_enabled": model.config.enable_global_trigger,
-            "cohesion_trigger_enabled": model.config.enable_cohesion_trigger,
-        })
-        result.update(compact_model_diagnostics(
-            model, injected_drift_sample=injected_drift_sample
-        ))
-    else:
-        result.update({
-            "legacy_drift_count": int(model.drift_count),
-            "final_lambda": float(model.lambda_param),
-        })
+    diagnostics = model.diagnostics()
+    error = diagnostics["error_decomposition"]
+    compute = diagnostics["compute"]
+    result.update({
+        "label_miss_rate": error["label_miss_rate"],
+        "activation_cluster_miss_rate": error[
+            "activation_cluster_miss_rate"
+        ],
+        "activation_label_miss_rate": error[
+            "activation_label_miss_rate"
+        ],
+        "br_label_miss_rate": error["br_label_miss_rate"],
+        "activation_missed_clusters": error[
+            "activation_missed_clusters"
+        ],
+        "activation_missed_labels": error[
+            "activation_missed_labels"
+        ],
+        "br_missed_labels": error["br_missed_labels"],
+        "false_negative_labels": error["missed_labels"],
+        "false_positive_activated_clusters": error[
+            "false_positive_activated_clusters"
+        ],
+        "feature_microclusters_enabled": False,
+        "activators_scored": compute["activators_scored"],
+        "activators_trained": compute["activators_trained"],
+        "labels_scored": compute["labels_scored"],
+        "labels_trained": compute["labels_trained"],
+        "scoring_fraction_of_flat": safe_divide(
+            compute["labels_scored"], compute["flat_scoring_equivalent"]
+        ).item(),
+        "training_fraction_of_flat": safe_divide(
+            compute["labels_trained"], compute["flat_training_equivalent"]
+        ).item(),
+        "final_gamma": model.config.stage_coupling_gamma,
+        "activation_threshold": model.config.gate_threshold,
+        "activation_margin": model.config.gate_margin,
+        "activation_learning_rate": model.config.activation_learning_rate,
+        "activation_l2": model.config.activation_l2,
+        "activation_preprocessing": model.config.activation_preprocessing,
+        "activation_scaler_decay": model.config.activation_scaler_decay,
+        "activation_scaler_clip": model.config.activation_scaler_clip,
+        "activation_scaler_floor": model.config.activation_scaler_floor,
+        "stage2_preprocessing": model.config.stage2_preprocessing,
+        "stage2_scaler_decay": model.config.stage2_scaler_decay,
+        "stage2_scaler_clip": model.config.stage2_scaler_clip,
+        "stage2_scaler_floor": model.config.stage2_scaler_floor,
+        "decision_mode": model.config.decision_mode,
+        "final_top_h": diagnostics["decision"]["top_h"]["h"],
+        "partition_mode": model.config.partition_mode,
+        "random_label_clusters": model.config.random_label_clusters,
+        "global_trigger_enabled": model.config.enable_global_trigger,
+        "cohesion_trigger_enabled": model.config.enable_cohesion_trigger,
+    })
+    result.update(compact_model_diagnostics(
+        model, injected_drift_sample=injected_drift_sample
+    ))
     return result
 
 
 def run_experiment_worker(
-    arff_path, dataset_name, model_kind="two-stage", config=None,
-    injected_drift_sample=None,
+    arff_path, dataset_name, config=None, injected_drift_sample=None,
 ):
     log = io.StringIO()
     with redirect_stdout(log):
@@ -396,7 +369,6 @@ def run_experiment_worker(
             arff_path,
             dataset_name,
             show_progress=False,
-            model_kind=model_kind,
             config=config,
             injected_drift_sample=injected_drift_sample,
         )
@@ -405,18 +377,12 @@ def run_experiment_worker(
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description=(
-            "Prequential evaluation for no-feature-clusters ML-DynED "
-            "and its baseline."
-        )
+        description="Prequential evaluation for no-feature-clusters ML-DynED."
     )
     parser.add_argument("--datasets-path", default="datasets")
     parser.add_argument(
         "--dataset", action="append", default=None,
         help="Run only this dataset filename or stem; repeat for several.",
-    )
-    parser.add_argument(
-        "--model", choices=("two-stage", "legacy"), default="two-stage"
     )
     parser.add_argument(
         "--activation-learning-rate", type=float, default=0.05,
@@ -481,10 +447,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     print("=" * 60)
-    print(
-        "No-Feature-Clusters ML-DynED"
-        if args.model == "two-stage" else "Legacy ML-DynED"
-    )
+    print("No-Feature-Clusters ML-DynED")
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
 
@@ -536,12 +499,10 @@ def main(argv=None):
         forced_recluster_interval=args.forced_recluster_interval,
         random_state=42,
     )
-    if args.model == "two-stage":
-        print("\nVariant: %s" % experiment_variant(config))
+    print("\nVariant: %s" % experiment_variant(config))
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    prefix = "twostage" if args.model == "two-stage" else "legacy"
-    output_file = f'results_{prefix}_realdata_{timestamp}.csv'
+    output_file = f'results_twostage_realdata_{timestamp}.csv'
     
     results = []
     dataset_order = {f.replace('.arff', ''): i for i, f in enumerate(arff_files)}
@@ -560,7 +521,6 @@ def main(argv=None):
                 results.append(run_experiment_realdata(
                     arff_path,
                     dataset_name,
-                    model_kind=args.model,
                     config=config,
                     injected_drift_sample=args.injected_drift_sample,
                 ))
@@ -578,7 +538,6 @@ def main(argv=None):
                     run_experiment_worker,
                     os.path.join(datasets_path, arff_file),
                     arff_file.replace('.arff', ''),
-                    args.model,
                     config,
                     args.injected_drift_sample,
                 ): arff_file

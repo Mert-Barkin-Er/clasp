@@ -1,8 +1,8 @@
 """Prequential threshold adaptation for the two-stage classifier.
 
-Unlike the legacy threshold mixin, this component stores the combined scores
-that were actually emitted before each training update.  It therefore never
-re-scores old samples with a newer partition or model state.
+This component stores the combined scores that were actually emitted before
+each training update. It therefore never re-scores old samples with a newer
+partition or model state.
 """
 from collections import deque
 
@@ -23,8 +23,8 @@ def _safe_divide(numerator, denominator):
 class ScoreThresholdOptimizer:
     """Windowed global-grid and per-label threshold optimization.
 
-    The optimization target is mean example-based F-beta, with the same
-    recall-safety idea used by the original ML-DynED threshold search.
+    The optimization target is mean example-based F-beta with a recall-safety
+    constraint.
     """
 
     def __init__(self, n_labels, fbeta=0.5, history_size=500,
@@ -57,7 +57,7 @@ class ScoreThresholdOptimizer:
         if not 0.0 <= float(recall_floor_fraction) <= 1.0:
             raise ValueError("recall_floor_fraction must lie in [0, 1].")
         self.fbeta = float(fbeta)
-        # The independent floor prevents the legacy window_size < 100 bug.
+        # The independent floor keeps small windows usable.
         self.history_size = max(200, int(history_size), int(min_samples))
         self.min_samples = max(1, int(min_samples))
         self.update_frequency = max(1, int(update_frequency))

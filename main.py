@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from DynED import TwoStageConfig, TwoStageMLDynED
+from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics

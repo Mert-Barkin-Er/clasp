@@ -9,14 +9,11 @@ from scipy.stats import friedmanchisquare, studentized_range
 
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-MLDYNED_RESULTS_PATTERNS = (
+TWOSTAGE_RESULTS_PATTERNS = (
     'results_twostage_realdata_*.csv',
-    'results_legacy_realdata_*.csv',
-    'results_realdata_*.csv',
 )
 MODEL_NAME = 'TwoStageMLDynED'
 SOTA_DIR = os.path.join(PROJECT_DIR, 'sota_csvs')
-FOLDER_OLD = os.path.join(PROJECT_DIR, 'old_comparison_results')
 
 METRICS = {
     'micro_f1':           ('micro_averaged_f1.csv',        'micro_f1',          True),
@@ -114,11 +111,7 @@ def _results_file_sort_key(path):
 def _results_file_timestamp(path):
     name = os.path.basename(path)
     timestamp = name.replace('.csv', '')
-    for prefix in (
-        'results_twostage_realdata_',
-        'results_legacy_realdata_',
-        'results_realdata_',
-    ):
+    for prefix in ('results_twostage_realdata_',):
         if timestamp.startswith(prefix):
             timestamp = timestamp[len(prefix):]
             break
@@ -130,12 +123,12 @@ def _results_file_timestamp(path):
 
 def latest_mldyned_results(search_dir=PROJECT_DIR):
     candidates = []
-    for pattern in MLDYNED_RESULTS_PATTERNS:
+    for pattern in TWOSTAGE_RESULTS_PATTERNS:
         candidates.extend(glob.glob(os.path.join(search_dir, pattern)))
     if not candidates:
         raise FileNotFoundError(
             "No result files found matching %s"
-            % ", ".join(MLDYNED_RESULTS_PATTERNS)
+            % ", ".join(TWOSTAGE_RESULTS_PATTERNS)
         )
     return max(candidates, key=_results_file_sort_key)
 
@@ -147,7 +140,9 @@ def result_model_name(results_df, results_path):
             return values[0]
     if os.path.basename(results_path).startswith('results_twostage_'):
         return MODEL_NAME
-    return 'MLDynED'
+    raise ValueError(
+        "result file has no unambiguous model identity: %s" % results_path
+    )
 
 
 def result_display_name(results_df, results_path, include_variant=False):
@@ -401,10 +396,7 @@ def compare_rankings(folder_old, folder_new):
             for model in sorted(old_only, key=lambda x: old[x]):
                 print(f"    {model:<20s}  rank: {old[model]:.2f}")
 
-        tracked_model = next(
-            (name for name in (MODEL_NAME, 'MLDynED') if name in common_models),
-            None
-        )
+        tracked_model = MODEL_NAME if MODEL_NAME in common_models else None
         if tracked_model is not None:
             old_r = old[tracked_model]
             new_r = new[tracked_model]
@@ -447,6 +439,9 @@ def compare_rankings(folder_old, folder_new):
 
 
 def _valid_dir(path):
+    if path is None:
+        print("Error: --old-dir is required when comparing ranking folders")
+        return False
     if os.path.isdir(path):
         return True
     print(f"Error: '{path}' is not a directory")
@@ -460,21 +455,18 @@ def parse_args():
     parser.add_argument(
         '--mode',
         choices=['generate', 'compare', 'both'],
-        default='both',
-        help='Default is both: generate comparison files, then compare the generated folder.'
+        default='generate',
+        help='Generate comparison files by default; compare requires --old-dir.'
     )
     parser.add_argument(
         '--mldyned-results',
         default=None,
-        help=(
-            'Defaults to the latest two-stage, legacy, or historical '
-            'real-data result file by filename timestamp.'
-        )
+        help='Defaults to the latest two-stage real-data result file.',
     )
     parser.add_argument(
         '--additional-results', action='append', default=None,
         help=(
-            'Additional legacy or ablation result CSV; repeat as needed. '
+            'Additional ablation result CSV; repeat as needed. '
             'This enables joint Friedman/Nemenyi tests for ranking metrics '
             'without bundled SOTA tables.'
         ),
@@ -485,7 +477,10 @@ def parse_args():
         default=None,
         help='Defaults to comparison_results_YYYY-MM-DD from the selected results file.'
     )
-    parser.add_argument('--old-dir', default=FOLDER_OLD)
+    parser.add_argument(
+        '--old-dir', default=None,
+        help='Existing ranking folder required by compare and both modes.',
+    )
     parser.add_argument(
         '--new-dir',
         default=None,
