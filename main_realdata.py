@@ -1,5 +1,6 @@
 import csv
 import io
+from itertools import islice
 import re
 import argparse
 import numpy as np
@@ -51,6 +52,7 @@ def parse_arff_value(value):
 
 
 def relation_label_count(relation, n_attrs):
+    """Return a signed label count: positive=first, negative=last."""
     relation = str(relation or '').strip().strip("'\"")
 
     reorder_match = re.search(
@@ -70,9 +72,9 @@ def relation_label_count(relation, n_attrs):
         flags=re.IGNORECASE
     )
     if class_count_match is not None:
-        label_count = abs(int(class_count_match.group(1)))
-        if 0 < label_count < n_attrs:
-            return label_count
+        signed_count = int(class_count_match.group(1))
+        if 0 < abs(signed_count) < n_attrs:
+            return signed_count
 
     return None
 
@@ -82,9 +84,12 @@ def is_label_name(name):
 
 
 def split_all_binary_columns(attr_names, relation):
-    label_count = relation_label_count(relation, len(attr_names))
-    if label_count is not None:
-        return attr_names[label_count:], attr_names[:label_count]
+    signed_count = relation_label_count(relation, len(attr_names))
+    if signed_count is not None:
+        label_count = abs(signed_count)
+        if signed_count > 0:
+            return attr_names[label_count:], attr_names[:label_count]
+        return attr_names[:-label_count], attr_names[-label_count:]
 
     label_cols = [name for name in attr_names if is_label_name(name)]
     if 0 < len(label_cols) < len(attr_names):
@@ -222,6 +227,7 @@ def run_experiment_realdata(
     show_progress=True,
     config=None,
     injected_drift_sample=None,
+    max_samples=None,
 ):
     """Run full-stream test-then-train evaluation with bounded memory."""
     print("\n%s" % ("=" * 60))
@@ -240,15 +246,20 @@ def run_experiment_realdata(
                 "injected_drift_sample must be a positive integer or None"
             )
         injected_drift_sample = int(numeric_drift_sample)
+    if max_samples is not None:
+        numeric_max_samples = float(max_samples)
+        if (not np.isfinite(numeric_max_samples) or
+                not numeric_max_samples.is_integer() or
+                numeric_max_samples < 1):
+            raise ValueError("max_samples must be a positive integer or None")
+        max_samples = int(numeric_max_samples)
     if config is None:
         config = TwoStageConfig()
     elif isinstance(config, dict):
         config = TwoStageConfig(**config)
 
-    np.random.seed(42)
-    model = TwoStageMLDynED(
-        n_labels=n_labels, config=config, random_state=42
-    )
+    np.random.seed(config.random_state)
+    model = TwoStageMLDynED(n_labels=n_labels, config=config)
     if injected_drift_sample is not None:
         model.watch_trigger_fires_from(injected_drift_sample)
     model_name = "TwoStageMLDynED"
@@ -258,6 +269,8 @@ def run_experiment_realdata(
     print("   Features: %d, Labels: %d" % (n_features, n_labels))
     metric_tracker = PrequentialMultilabelMetrics(n_labels)
     rows = iter_arff_rows(arff_path, schema)
+    if max_samples is not None:
+        rows = islice(rows, max_samples)
     rows = tqdm(
         rows,
         desc="   Test-then-train",
@@ -296,13 +309,16 @@ def run_experiment_realdata(
         "n_train": 0,
         "n_test": n_total,
         "n_stream": n_total,
+        "sample_limit": max_samples,
         "n_features": n_features,
         "n_labels": n_labels,
+        "random_state": model.config.random_state,
     }
     result.update(metrics)
     diagnostics = model.diagnostics()
     error = diagnostics["error_decomposition"]
     compute = diagnostics["compute"]
+    thresholds = diagnostics["thresholds"]
     result.update({
         "label_miss_rate": error["label_miss_rate"],
         "activation_cluster_miss_rate": error[
@@ -353,6 +369,13 @@ def run_experiment_realdata(
         "random_label_clusters": model.config.random_label_clusters,
         "global_trigger_enabled": model.config.enable_global_trigger,
         "cohesion_trigger_enabled": model.config.enable_cohesion_trigger,
+        "threshold_history_observations": thresholds["history_size"],
+        "threshold_history_capacity": thresholds["history_capacity"],
+        "threshold_partition_resets": thresholds["partition_resets"],
+        "threshold_optimization_attempts": thresholds[
+            "optimization_attempts"
+        ],
+        "threshold_successful_updates": thresholds["successful_updates"],
     })
     result.update(compact_model_diagnostics(
         model, injected_drift_sample=injected_drift_sample
@@ -362,6 +385,7 @@ def run_experiment_realdata(
 
 def run_experiment_worker(
     arff_path, dataset_name, config=None, injected_drift_sample=None,
+    max_samples=None,
 ):
     log = io.StringIO()
     with redirect_stdout(log):
@@ -371,6 +395,7 @@ def run_experiment_worker(
             show_progress=False,
             config=config,
             injected_drift_sample=injected_drift_sample,
+            max_samples=max_samples,
         )
     return result, log.getvalue()
 
@@ -436,6 +461,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "--injected-drift-sample", type=int, default=None,
         help="Optional known drift index for trigger time-to-fire reporting.",
+    )
+    parser.add_argument(
+        "--max-samples", type=int, default=None,
+        help="Optional positive per-dataset stream limit for quick experiments.",
     )
     parser.add_argument(
         "--workers", type=int, default=PARALLEL_DATASET_WORKERS,
@@ -523,6 +552,7 @@ def main(argv=None):
                     dataset_name,
                     config=config,
                     injected_drift_sample=args.injected_drift_sample,
+                    max_samples=args.max_samples,
                 ))
                 save_results()
             except Exception as e:
@@ -540,6 +570,7 @@ def main(argv=None):
                     arff_file.replace('.arff', ''),
                     config,
                     args.injected_drift_sample,
+                    args.max_samples,
                 ): arff_file
                 for arff_file in arff_files
             }

@@ -66,6 +66,7 @@ def _attribute(line):
 
 
 def _relation_label_count(relation, n_attributes):
+    """Return a signed label count: positive=first, negative=last."""
     relation = _unquote(relation)
     reorder = re.search(
         r"Reorder-R(\d+)-(\d+),1-(\d+)", relation, flags=re.IGNORECASE
@@ -81,9 +82,9 @@ def _relation_label_count(relation, n_attributes):
         flags=re.IGNORECASE,
     )
     if class_count is not None:
-        count = abs(int(class_count.group(1)))
-        if 0 < count < n_attributes:
-            return count
+        signed_count = int(class_count.group(1))
+        if 0 < abs(signed_count) < n_attributes:
+            return signed_count
     return None
 
 
@@ -94,10 +95,16 @@ def _is_binary_type(attribute_type):
 
 
 def _infer_columns(relation, names, types):
-    count = _relation_label_count(relation, len(names))
-    if count is not None:
-        label_indices = tuple(range(count))
-        feature_indices = tuple(range(count, len(names)))
+    signed_count = _relation_label_count(relation, len(names))
+    if signed_count is not None:
+        count = abs(signed_count)
+        if signed_count > 0:
+            label_indices = tuple(range(count))
+            feature_indices = tuple(range(count, len(names)))
+        else:
+            split = len(names) - count
+            feature_indices = tuple(range(split))
+            label_indices = tuple(range(split, len(names)))
         return feature_indices, label_indices
 
     named_labels = tuple(

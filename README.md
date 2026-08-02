@@ -1,18 +1,22 @@
 # ML-DynED
 
-This repository contains two prequential multi-label stream classifiers:
+This repository contains a prequential multi-label stream classifier:
 
-- `TwoStageMLDynED` is the label-cluster architecture used by the experiment
-  runners. It learns a decayed label-affinity partition, predicts plausible
-  clusters with feature micro-clusters, and evaluates conditionally trained
-  binary label models only inside the gate.
-- `MLDynED` is the original flat dynamic ensemble and remains available as the
-  published baseline and ablation reference.
+- `TwoStageMLDynED` is the adaptive label-partition architecture used by the
+  experiment runners. NetworkX Louvain clustering maintains decayed
+  label-affinity groups when available (with the existing deterministic
+  greedy-modularity fallback), one online logistic model predicts the
+  activation of each label cluster, and binary-relevance models are evaluated
+  and trained only in the relevant clusters.
 
-## Two-stage model
+The active `TwoStageMLDynED` design has no feature micro-clusters. Cluster
+activation is learned directly by online logistic models rather than nearest
+micro-cluster matching.
+
+## Adaptive label-partition model
 
 ```python
-from DynED import TwoStageMLDynED
+from dyned_hierarchy import TwoStageMLDynED
 
 model = TwoStageMLDynED(n_labels=20)
 
@@ -24,39 +28,59 @@ for x, y in stream:
 print(model.diagnostics())
 ```
 
-`fit(X, Y)` is available for an initial stream warm-up. Features are
-standardized online by default, so callers should pass raw numeric features
-unless internal standardization is disabled in `TwoStageConfig`. Scaling
-statistics are cumulative by default (`feature_scaler_decay=0.0`) and do not
-inherit the fast micro-cluster fading rate. The ARFF runners detect fully
-binary feature schemas automatically and retain the
-paper's fixed radius of `0.495`; `--feature-mode` can override that decision.
-Stage 2 receives raw features through its own cumulative sparse RMS scaler.
-It freezes the first observed category of each binary coordinate as a stable
-zero reference, so both ordinary `0=absent` data and inverted encodings such
-as `NO=1` remain sparse without later coordinate flips. Non-binary coordinates
-use uncentered RMS scaling, and all outputs are clipped before online logistic
-updates. Use `--stage2-preprocessing rms` for
-plain uncentered RMS, `none` for raw features, or `shared` for the legacy
-stage-1 coordinate path. The scaler is global to stage 2: it updates exactly
-once after each stream row, independently of how many gated label learners
-update. Custom stage-2 learners therefore receive preprocessed one-dimensional
-NumPy vectors; choose `none` when a custom learner already performs scaling.
+`fit(X, Y)` is available for an initial stream warm-up. At prediction time,
+every cluster activator is evaluated and the activation rule selects a small
+set of plausible clusters. Only the binary-relevance classifiers inside those
+activated clusters are scored. At training time, all cluster activators learn
+the revealed meta-label vector, while binary classifiers are updated only for
+labels in true-active clusters.
 
-The default configuration follows the design specification:
+For a label \(l\) in cluster \(j\), the final score is
+`activation_score[j] ** gamma * br_probability[l]`; labels outside the
+activated clusters remain zero. `gamma=0` removes activation-score damping
+inside the selected clusters without disabling structural selection.
 
-- feature micro-cluster decay `0.25`, independent cumulative feature scaling,
-  three nearest mature clusters, mature weight `3`;
-- independent modal sparse-RMS stage-2 scaling with zero decay, RMS floor
-  `0.01`, and clip `10`;
-- co-occurrence/trigger decay `0.001`, Hoeffding confidence `0.05`;
+Cluster activators and binary label learners have independent feature
+preprocessing. Both use cumulative sparse RMS scaling by default. The scaler
+freezes the first observed category of each binary coordinate as a stable zero
+reference, so both ordinary `0=absent` data and inverted encodings such as
+`NO=1` remain sparse without later coordinate flips. Non-binary coordinates
+use uncentered RMS scaling, and outputs are clipped before online logistic
+updates. Use `rms` for plain uncentered RMS or `none` for raw features:
+
+```text
+python main_realdata.py --activation-preprocessing rms
+python main_realdata.py --stage2-preprocessing none
+```
+
+Each scaler updates exactly once per stream row, independently of how many
+models are selected. Custom binary learners receive preprocessed
+one-dimensional NumPy vectors; choose `none` when a custom learner already
+performs scaling.
+
+Decayed label co-occurrence and cohesion statistics can trigger
+re-partitioning. Exact cluster activators are preserved, changed activation
+targets are reset, and affected binary label models enter a short migration
+adaptation period.
+
+The default configuration uses:
+
+- online logistic cluster activators with learning rate `0.05`, zero L2, and
+  modal sparse-RMS preprocessing with zero decay, RMS floor `0.01`, and clip
+  `10`;
+- the same default preprocessing for the conditional binary-relevance layer;
+- co-occurrence/trigger decay `0.001` and Hoeffding confidence `0.05`;
 - global and per-cluster effective-sample floors of `200` and `50`;
-- maximum label-cluster size `12`, gate floor `0.05`, gate margin `1`;
-- stage coupling exponent `1.0`.
+- a maximum label-cluster size of `12`;
+- activation threshold `0.05`, activation margin `1`, and coupling exponent
+  `1.0`;
+- adaptive per-label threshold decisions.
 
-The diagnostics report the current partition, trigger armed/disarmed state,
-partition changes, mature micro-cluster count, labels scored/trained, model
-migrations, and the stage-1/stage-2 false-negative decomposition.
+Diagnostics report the current label partition, trigger armed/disarmed state,
+partition changes, labels scored and trained, model migrations, and separate
+activation-versus-binary-relevance false-negative rates. They also report
+`feature_microclusters_enabled=False` to make the active architecture
+unambiguous.
 
 Checkpoints preserve the complete online state:
 
@@ -66,6 +90,9 @@ restored = TwoStageMLDynED.loads(payload)
 ```
 
 `loads` uses Python pickle and must therefore receive only trusted payloads.
+Checkpoints created by the earlier feature-micro-cluster architecture are
+rejected explicitly because feature-micro-cluster routing state cannot be
+migrated safely to the online logistic cluster activators.
 
 ## Evaluation runners
 
@@ -76,21 +103,17 @@ full-stream test-then-train evaluation with bounded metric buffers:
 python main_realdata.py --dataset Enron --workers 1
 ```
 
-Every result row identifies `model`, `variant`, and `protocol`, and includes
-headline metrics, stage-error decomposition, compute fractions, partition
-changes, trigger fires/no-ops, disarmed warnings, and compact event timelines.
-For injected-drift streams, pass `--injected-drift-sample N` to record the
-first subsequent trigger and its time-to-fire.
-The original model remains an explicit baseline:
+Every result row identifies `model`, `variant`, and `protocol`. Two-stage
+variants include `no-feature-clusters`, and result rows include headline
+metrics, activation/BR miss decomposition, selective-compute fractions,
+partition changes, trigger fires/no-ops, disarmed warnings, and compact event
+timelines. For injected-drift streams, pass `--injected-drift-sample N` to
+record the first subsequent trigger and its time-to-fire.
+
+The label-partition evaluation arms are selectable from the command line:
 
 ```text
-python main_realdata.py --dataset Enron --model legacy --workers 1
-```
-
-The frozen evaluation arms are selectable from the command line:
-
-```text
-# flat BR equivalence anchor
+# flat BR equivalence anchor without adaptive label partitions
 python main_realdata.py --partition-mode flat
 
 # random clusters with sizes matched to the detected partition
@@ -102,13 +125,16 @@ python main_realdata.py --partition-mode frozen
 # global Q trigger only
 python main_realdata.py --disable-cohesion-trigger
 
-# soft gating and a gamma sweep point
-python main_realdata.py --gate soft --gamma 0.5
+# remove activation-score damping inside activated clusters
+python main_realdata.py --gamma 0
 
-# stage-2 preprocessing ablations
+# cluster-activation rule and preprocessing ablations
+python main_realdata.py --activation-threshold 0.1 --activation-margin 2
+python main_realdata.py --activation-preprocessing none
+
+# label-learner preprocessing ablations
 python main_realdata.py --stage2-preprocessing rms
 python main_realdata.py --stage2-preprocessing none
-python main_realdata.py --stage2-preprocessing shared
 
 # adaptive label-cardinality top-h decision fallback
 python main_realdata.py --decision top-h
@@ -117,26 +143,55 @@ python main_realdata.py --decision top-h
 python main_realdata.py --forced-recluster-interval 10000
 ```
 
-With hard gating, `gamma=0` removes stage-1 score damping inside the selected
-clusters while the gate still enforces structural filtering. Use
-`--gate soft --gamma 0` for fully ungated stage-2 scores; use
-`--partition-mode flat` for the exact flat-BR equivalence anchor.
+The flat partition bypasses cluster selection and is the exact full-BR
+equivalence anchor. Other partition arms compare activation quality,
+selective compute, structural adaptation, and model migration. `main.py` uses
+the same ARFF schema decoder and model for the synthetic-stream suite.
 
-`main.py` uses the same ARFF schema decoder and two-stage model for the
-synthetic-stream suite. `generate_comparison.py` recognizes both new two-stage
-and legacy result files without relabeling one as the other. It writes average
-ranks plus complete-case Friedman statistics and Nemenyi pairwise decisions
-for every reported metric, including ranking loss and average precision. Since
-the bundled SOTA tables do not contain those two ranking measures, pass repeatable
-`--additional-results` files for joint baseline/ablation tests on them.
+`generate_comparison.py` recognizes adaptive-partition result files. It writes
+average ranks plus complete-case Friedman statistics and Nemenyi pairwise
+decisions for every reported metric, including ranking loss and average
+precision. Since the bundled SOTA tables do not contain those two ranking
+measures, pass repeatable `--additional-results` files for joint ablation tests
+on them.
 
-To run the original model explicitly:
+## Hyperparameter sweeps
 
-```python
-from DynED import MLDynED
+`sweep_hyperparameters.py` runs deterministic random searches and saves every
+completed dataset/configuration pair immediately, so an interrupted sweep can
+be resumed. The current model has no single sliding `window_size`:
 
-baseline = MLDynED(n_labels=20)
+- `threshold_history_size` is the bounded window used to tune label
+  thresholds;
+- `cooccurrence_decay` controls streaming memory, with an exact half-life of
+  `1 / cooccurrence_decay` samples (`0` means no forgetting).
+
+Start with memory and window behavior:
+
+```text
+python sweep_hyperparameters.py --space memory --trials 60
 ```
+
+The default tuning suite is Emotions, Yeast, Enron, and Scene. Repeat
+`--dataset` to choose another suite, and use `--max-samples` for a quick
+exploratory pass:
+
+```text
+python sweep_hyperparameters.py --space core --trials 200 --workers 2 --dataset Enron --dataset Scene --max-samples 2000 --output-dir sweeps/core_200
+```
+
+`core` also varies learning rates, regularization, clustering, and gating.
+`broad` additionally varies preprocessing, scalers, migration, and threshold
+policy. Resume an interrupted named sweep with:
+
+```text
+python sweep_hyperparameters.py --output-dir sweeps/core_200 --resume
+```
+
+Each sweep writes the frozen manifest, per-dataset results, aggregate ranking,
+accuracy/compute Pareto front, and best full configuration. Configuration zero
+is always the current default. Use separate tuning and final-evaluation
+datasets if the reported final score is intended as an unbiased estimate.
 
 ## Tests
 

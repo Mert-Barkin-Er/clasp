@@ -1,6 +1,9 @@
 import math
+import sys
+import types
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 
@@ -126,6 +129,57 @@ class PartitionManagerTests(unittest.TestCase):
         )
         self.assertFalse(manager.diagnostics["warmup"])
         self.assertFalse(manager.diagnostics["global_trigger"]["armed"])
+
+    def test_auto_partitioning_uses_louvain_with_configured_parameters(self):
+        calls = {}
+
+        class FakeGraph:
+            def __init__(self):
+                self.nodes = []
+                self.edges = []
+
+            def add_nodes_from(self, nodes):
+                self.nodes.extend(nodes)
+
+            def add_edge(self, left, right, weight):
+                self.edges.append((left, right, weight))
+
+        def fake_louvain(graph, weight, resolution, seed):
+            calls.update({
+                "graph": graph,
+                "weight": weight,
+                "resolution": resolution,
+                "seed": seed,
+            })
+            return ({0, 1}, {2, 3})
+
+        fake_networkx = types.SimpleNamespace(
+            Graph=FakeGraph,
+            community=types.SimpleNamespace(
+                louvain_communities=fake_louvain
+            ),
+        )
+        manager = LabelClusterManager(
+            4,
+            self.config(
+                cluster_method="auto",
+                resolution=1.7,
+                louvain_seed=23,
+                start_in_warmup=False,
+            ),
+        )
+        manager.cooccurrence.update({0, 1}, 0)
+        manager.cooccurrence.update({2, 3}, 1)
+
+        with patch.dict(sys.modules, {"networkx": fake_networkx}):
+            parts, backend = manager._cluster_members(range(4))
+
+        self.assertEqual(parts, [(0, 1), (2, 3)])
+        self.assertEqual(backend, "networkx_louvain")
+        self.assertEqual(calls["weight"], "weight")
+        self.assertEqual(calls["resolution"], 1.7)
+        self.assertEqual(calls["seed"], 23)
+        self.assertEqual(calls["graph"].nodes, [0, 1, 2, 3])
 
     def test_cohesion_drop_splits_only_the_affected_cluster(self):
         manager = LabelClusterManager(

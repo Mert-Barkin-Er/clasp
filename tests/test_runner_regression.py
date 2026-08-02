@@ -1,9 +1,10 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 
-from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
-from dyned_arff_stream import inspect_arff_schema
+from dyned_hierarchy import TwoStageConfig
 from dyned_experiment_diagnostics import compact_model_diagnostics
 from generate_comparison import (
     METRICS,
@@ -15,68 +16,84 @@ from main import load_synthetic_arff, run_experiment
 from main_realdata import (
     experiment_variant,
     parse_args,
-    resolve_feature_mode,
     run_experiment_realdata,
 )
 
 
 class RealDataRunnerRegressionTests(unittest.TestCase):
-    def test_cli_exposes_independent_scaler_decay(self):
+    def test_cli_exposes_logistic_activation_gate_and_independent_scaling(self):
         args = parse_args([
-            "--feature-scaler-decay", "0.001",
-            "--stage2-preprocessing", "shared",
+            "--activation-learning-rate", "0.07",
+            "--activation-l2", "0.003",
+            "--activation-preprocessing", "rms",
+            "--activation-scaler-decay", "0.004",
+            "--activation-scaler-floor", "0.03",
+            "--activation-scaler-clip", "6.5",
+            "--activation-threshold", "0.5",
+            "--activation-margin", "0",
+            "--gamma", "0.8",
+            "--stage2-preprocessing", "rms",
             "--stage2-scaler-decay", "0.002",
             "--stage2-scaler-floor", "0.02",
             "--stage2-scaler-clip", "7.5",
         ])
-        self.assertEqual(args.feature_scaler_decay, 0.001)
-        self.assertEqual(args.stage2_preprocessing, "shared")
+        self.assertEqual(args.activation_learning_rate, 0.07)
+        self.assertEqual(args.activation_l2, 0.003)
+        self.assertEqual(args.activation_preprocessing, "rms")
+        self.assertEqual(args.activation_scaler_decay, 0.004)
+        self.assertEqual(args.activation_scaler_floor, 0.03)
+        self.assertEqual(args.activation_scaler_clip, 6.5)
+        self.assertEqual(args.activation_threshold, 0.5)
+        self.assertEqual(args.activation_margin, 0)
+        self.assertEqual(args.gamma, 0.8)
+        self.assertEqual(args.stage2_preprocessing, "rms")
         self.assertEqual(args.stage2_scaler_decay, 0.002)
         self.assertEqual(args.stage2_scaler_floor, 0.02)
         self.assertEqual(args.stage2_scaler_clip, 7.5)
+        for removed_attribute in (
+            "feature_scaler_decay", "feature_mode", "microcluster_radius",
+        ):
+            self.assertFalse(hasattr(args, removed_attribute))
 
-        for preprocessing in ("sparse-rms", "rms", "none", "shared"):
+        for preprocessing in ("sparse-rms", "rms", "none"):
             with self.subTest(preprocessing=preprocessing):
                 parsed = parse_args([
+                    "--activation-preprocessing", preprocessing,
                     "--stage2-preprocessing", preprocessing,
                 ])
                 self.assertEqual(
+                    parsed.activation_preprocessing, preprocessing
+                )
+                self.assertEqual(
                     parsed.stage2_preprocessing, preprocessing
                 )
+
+        for option in (
+            "--activation-preprocessing", "--stage2-preprocessing",
+        ):
+            with self.subTest(option=option):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        parse_args([option, "shared"])
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(["--model", "two-stage"])
 
     def _arff_file(self):
         handle = tempfile.NamedTemporaryFile(
             mode="w", suffix=".arff", delete=False, encoding="utf-8"
         )
         handle.write("""
-@relation 'runner-toy -C -2'
+@relation 'runner-toy -C 2'
 @attribute label0 {0,1}
 @attribute label1 {0,1}
 @attribute x numeric
 @data
 1,0,0.0
-1,0,0.1
 0,1,1.0
+1,0,0.1
 0,1,1.1
-""")
-        handle.close()
-        self.addCleanup(
-            lambda: os.path.exists(handle.name) and os.unlink(handle.name)
-        )
-        return handle.name
-
-    def _binary_arff_file(self):
-        handle = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".arff", delete=False, encoding="utf-8"
-        )
-        handle.write("""
-@relation 'binary-runner -C -1'
-@attribute label0 {0,1}
-@attribute bit0 {0,1}
-@attribute bit1 {0,1}
-@data
-1,0,1
-0,1,0
 """)
         handle.close()
         self.addCleanup(
@@ -86,16 +103,18 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
 
     def test_two_stage_runner_uses_full_prequential_stream_and_identity(self):
         config = TwoStageConfig(
-            feature_decay=0.0,
-            standardize_features=False,
-            microcluster_radius=10.0,
-            mature_microcluster_weight=1.0,
             cooccurrence_decay=0.0,
             global_min_effective_samples=2.0,
             cohesion_min_effective_samples=2.0,
+            nursery_min_label_mass=1.0,
+            forced_recluster_interval=1,
             cluster_method="greedy_modularity",
             threshold_min_samples=2,
             threshold_update_frequency=2,
+            activation_learning_rate=0.1,
+            activation_preprocessing="none",
+            gate_threshold=0.51,
+            gate_margin=0,
             stage2_preprocessing="sparse_rms",
             stage2_scaler_decay=0.002,
             stage2_scaler_clip=7.5,
@@ -104,7 +123,7 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         )
         result = run_experiment_realdata(
             self._arff_file(), "runner-toy", show_progress=False,
-            model_kind="two-stage", config=config,
+            config=config,
             injected_drift_sample=2,
         )
 
@@ -115,13 +134,28 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(result["n_test"], 4)
         self.assertEqual(result["n_stream"], 4)
         self.assertEqual(result["n_labels"], 2)
-        self.assertEqual(result["feature_mode"], "numeric")
-        self.assertEqual(result["feature_decay"], 0.0)
-        self.assertEqual(result["feature_scaler_decay"], 0.0)
+        self.assertEqual(result["random_state"], 3)
+        self.assertIsNone(result["sample_limit"])
+        self.assertFalse(result["feature_microclusters_enabled"])
+        self.assertEqual(result["activation_learning_rate"], 0.1)
+        self.assertEqual(result["activation_preprocessing"], "none")
+        self.assertEqual(result["activation_threshold"], 0.51)
+        self.assertEqual(result["activation_margin"], 0)
+        self.assertEqual(result["final_gamma"], 1.0)
         self.assertEqual(result["stage2_preprocessing"], "sparse_rms")
         self.assertEqual(result["stage2_scaler_decay"], 0.002)
         self.assertEqual(result["stage2_scaler_clip"], 7.5)
         self.assertEqual(result["stage2_scaler_floor"], 0.02)
+        self.assertIn("label_miss_rate", result)
+        self.assertIn("activation_cluster_miss_rate", result)
+        self.assertIn("activation_label_miss_rate", result)
+        self.assertIn("br_label_miss_rate", result)
+        self.assertEqual(result["activators_scored"], 6)
+        self.assertEqual(result["activators_trained"], 6)
+        self.assertEqual(result["labels_scored"], 6)
+        self.assertEqual(result["labels_trained"], 6)
+        self.assertEqual(result["scoring_fraction_of_flat"], 0.75)
+        self.assertEqual(result["training_fraction_of_flat"], 0.75)
         self.assertIn("partition_change_count", result)
         self.assertIn("scoring_fraction_of_flat", result)
         self.assertEqual(result["injected_drift_sample"], 2)
@@ -136,35 +170,20 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(feature_names, ["x"])
         self.assertEqual(label_names, ["label0", "label1"])
 
-    def test_feature_mode_auto_detects_binary_and_allows_override(self):
-        schema = inspect_arff_schema(self._binary_arff_file())
-        resolved_config, resolved = resolve_feature_mode(
-            TwoStageConfig(), schema, "auto"
-        )
-        self.assertEqual(resolved, "binary")
-        self.assertTrue(resolved_config.binary_features)
-        model = TwoStageMLDynED(1, config=resolved_config)
-        self.assertEqual(model.model.stage1.theta, 0.495)
-        self.assertFalse(model.model.stage1.standardize)
-
-        numeric_config, numeric = resolve_feature_mode(
-            TwoStageConfig(binary_features=True), schema, "numeric"
-        )
-        self.assertEqual(numeric, "numeric")
-        self.assertFalse(numeric_config.binary_features)
-
     def test_standard_runner_keeps_warmup_out_of_prequential_count(self):
         result = run_experiment(
             self._arff_file(), "runner-toy", batch_train_ratio=0.5,
             config=TwoStageConfig(
-                feature_decay=0.0,
-                standardize_features=False,
-                microcluster_radius=10.0,
-                mature_microcluster_weight=1.0,
                 cooccurrence_decay=0.0,
                 global_min_effective_samples=2.0,
                 cohesion_min_effective_samples=2.0,
+                nursery_min_label_mass=1.0,
+                forced_recluster_interval=1,
                 cluster_method="greedy_modularity",
+                activation_learning_rate=0.1,
+                activation_preprocessing="none",
+                gate_threshold=0.51,
+                gate_margin=0,
                 stage2_preprocessing="sparse_rms",
                 stage2_scaler_decay=0.003,
                 stage2_scaler_clip=6.5,
@@ -179,6 +198,17 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(result["stage2_scaler_decay"], 0.003)
         self.assertEqual(result["stage2_scaler_clip"], 6.5)
         self.assertEqual(result["stage2_scaler_floor"], 0.03)
+        self.assertFalse(result["feature_microclusters_enabled"])
+        self.assertIn("label_miss_rate", result)
+        self.assertEqual(result["activation_preprocessing"], "none")
+        self.assertEqual(result["activation_threshold"], 0.51)
+        self.assertEqual(result["activation_margin"], 0)
+        self.assertEqual(result["activators_scored"], 4)
+        self.assertEqual(result["activators_trained"], 6)
+        self.assertEqual(result["labels_scored"], 2)
+        self.assertEqual(result["labels_trained"], 6)
+        self.assertEqual(result["scoring_fraction_of_flat"], 0.5)
+        self.assertEqual(result["training_fraction_of_flat"], 0.75)
 
     def test_comparison_prefers_explicit_model_identity(self):
         class Frame:
@@ -194,27 +224,56 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         )
 
     def test_variant_names_match_trigger_configuration(self):
-        self.assertTrue(experiment_variant(TwoStageConfig()).startswith(
-            "q-plus-cohesion_"
-        ))
-        self.assertTrue(experiment_variant(TwoStageConfig(
-            enable_cohesion_trigger=False
-        )).startswith("q-only_"))
-        self.assertTrue(experiment_variant(TwoStageConfig(
-            enable_global_trigger=False
-        )).startswith("cohesion-only_"))
-        self.assertTrue(experiment_variant(TwoStageConfig(
-            enable_global_trigger=False, enable_cohesion_trigger=False
-        )).startswith("triggers-disabled_"))
+        variants_by_trigger = {
+            "q-plus-cohesion": experiment_variant(TwoStageConfig()),
+            "q-only": experiment_variant(TwoStageConfig(
+                enable_cohesion_trigger=False
+            )),
+            "cohesion-only": experiment_variant(TwoStageConfig(
+                enable_global_trigger=False
+            )),
+            "triggers-disabled": experiment_variant(TwoStageConfig(
+                enable_global_trigger=False, enable_cohesion_trigger=False
+            )),
+        }
+        for trigger_name, variant in variants_by_trigger.items():
+            with self.subTest(trigger=trigger_name):
+                self.assertTrue(variant.startswith(
+                    "no-feature-clusters_"
+                ))
+                self.assertIn("_%s_" % trigger_name, variant)
+                self.assertIn(
+                    "_logistic-activation-threshold-0.05-margin-1_gamma-1_",
+                    variant,
+                )
         variants = {
             experiment_variant(TwoStageConfig(stage2_preprocessing=mode))
-            for mode in ("sparse_rms", "rms", "none", "shared")
+            for mode in ("sparse_rms", "rms", "none")
         }
-        self.assertEqual(len(variants), 4)
+        self.assertEqual(len(variants), 3)
+        activation_variants = {
+            experiment_variant(TwoStageConfig(
+                activation_preprocessing=mode
+            ))
+            for mode in ("sparse_rms", "rms", "none")
+        }
+        self.assertEqual(len(activation_variants), 3)
+        self.assertIn(
+            "activator-lr0.05-l20-sparse-rms-d0-floor0.01-clip10",
+            experiment_variant(TwoStageConfig()),
+        )
         self.assertIn(
             "stage2-sparse-rms-d0-floor0.01-clip10", experiment_variant(
             TwoStageConfig()
             )
+        )
+        self.assertNotEqual(
+            experiment_variant(TwoStageConfig()),
+            experiment_variant(TwoStageConfig(
+                gate_threshold=0.5,
+                gate_margin=0,
+                stage_coupling_gamma=0.8,
+            )),
         )
 
     def test_friedman_nemenyi_reports_significant_rank_separation(self):
