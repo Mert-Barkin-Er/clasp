@@ -26,6 +26,8 @@ PARALLEL_DATASET_WORKERS = max(1, min(
     int(os.getenv("MLDYNED_DATASET_WORKERS", "1")),
     os.cpu_count() or 1,
 ))
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
 
 
 def safe_divide(numer, denom):
@@ -404,7 +406,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Prequential evaluation for no-feature-clusters ML-DynED."
     )
-    parser.add_argument("--datasets-path", default="datasets")
+    parser.add_argument("--datasets-path", default=DEFAULT_DATASETS_PATH)
     parser.add_argument(
         "--dataset", action="append", default=None,
         help="Run only this dataset filename or stem; repeat for several.",

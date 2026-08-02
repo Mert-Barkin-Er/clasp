@@ -11,6 +11,7 @@ import pandas as pd
 
 from dyned_hierarchy import TwoStageConfig
 from sweep_hyperparameters import (
+    DEFAULT_DATASETS_PATH,
     accuracy_compute_pareto,
     build_jobs,
     build_trial_configs,
@@ -18,10 +19,20 @@ from sweep_hyperparameters import (
     memory_half_life,
     summarize_results,
     main as sweep_main,
+    parse_args as parse_sweep_args,
 )
 
 
 class HyperparameterSweepTests(unittest.TestCase):
+    def test_default_dataset_path_is_anchored_to_the_project(self):
+        self.assertEqual(
+            os.path.normcase(parse_sweep_args([]).datasets_path),
+            os.path.normcase(DEFAULT_DATASETS_PATH),
+        )
+        self.assertTrue(os.path.isfile(os.path.join(
+            DEFAULT_DATASETS_PATH, "Enron.arff"
+        )))
+
     def test_memory_horizon_and_effective_sample_limit(self):
         self.assertEqual(memory_half_life(0.001), 1000.0)
         self.assertTrue(math.isinf(memory_half_life(0.0)))

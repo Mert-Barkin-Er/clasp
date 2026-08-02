@@ -27,6 +27,8 @@ from main_realdata import run_experiment_realdata
 
 
 SCHEMA_VERSION = 1
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
 DEFAULT_DATASETS = ("Emotions", "Yeast", "Enron", "Scene")
 
 OBJECTIVE_DIRECTIONS = {
@@ -251,12 +253,16 @@ def resolve_datasets(datasets_path, requested=None, use_all=False):
         names = list(requested or DEFAULT_DATASETS)
         selected = []
         for name in names:
-            key = str(name).lower()
+            key = os.path.basename(str(name).strip()).lower()
             path = by_name.get(key) or by_stem.get(
                 os.path.splitext(key)[0]
             )
             if path is None:
-                raise FileNotFoundError("Dataset not found: %s" % name)
+                available = ", ".join(sorted(by_stem))
+                raise FileNotFoundError(
+                    "Dataset not found: %s in %s. Available datasets: %s"
+                    % (name, datasets_path, available)
+                )
             if path not in selected:
                 selected.append(path)
     if not selected:
@@ -618,7 +624,7 @@ def parse_args(argv=None):
             "hyperparameter sweeps."
         )
     )
-    parser.add_argument("--datasets-path", default="datasets")
+    parser.add_argument("--datasets-path", default=DEFAULT_DATASETS_PATH)
     parser.add_argument(
         "--dataset", action="append", default=None,
         help=(

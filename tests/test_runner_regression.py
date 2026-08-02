@@ -21,6 +21,13 @@ from main_realdata import (
 
 
 class RealDataRunnerRegressionTests(unittest.TestCase):
+    def test_default_dataset_path_is_anchored_to_the_project(self):
+        datasets_path = parse_args([]).datasets_path
+        self.assertTrue(os.path.isabs(datasets_path))
+        self.assertTrue(os.path.isfile(os.path.join(
+            datasets_path, "Enron.arff"
+        )))
+
     def test_cli_exposes_logistic_activation_gate_and_independent_scaling(self):
         args = parse_args([
             "--activation-learning-rate", "0.07",
