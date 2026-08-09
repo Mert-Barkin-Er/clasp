@@ -91,6 +91,60 @@ class ArffStreamTests(unittest.TestCase):
 """)
         self.assertTrue(inspect_arff_schema(path).all_features_binary)
 
+    def test_dense_row_allows_one_trailing_empty_field(self):
+        path = self._file("""
+@relation 'trailing-comma -C -1'
+@attribute amount numeric
+@attribute label0 {0,1}
+@data
+2.5,1,
+3.5,0
+""")
+        rows = list(iter_arff_rows(path))
+        np.testing.assert_array_equal(rows[0][0], [2.5])
+        np.testing.assert_array_equal(rows[0][1], [1])
+        np.testing.assert_array_equal(rows[1][0], [3.5])
+        np.testing.assert_array_equal(rows[1][1], [0])
+
+    def test_dense_row_rejects_nonempty_surplus_field(self):
+        path = self._file("""
+@relation 'surplus -C -1'
+@attribute amount numeric
+@attribute label0 {0,1}
+@data
+2.5,1,surplus
+""")
+        with self.assertRaisesRegex(
+            ValueError, "expected 2 values, received 3"
+        ):
+            list(iter_arff_rows(path))
+
+    def test_dense_row_rejects_explicit_surplus_empty_field(self):
+        path = self._file('''
+@relation 'surplus-empty -C -1'
+@attribute amount numeric
+@attribute label0 {0,1}
+@data
+2.5,1,""
+''')
+        with self.assertRaisesRegex(
+            ValueError, "expected 2 values, received 3"
+        ):
+            list(iter_arff_rows(path))
+
+    def test_dense_row_rejects_multiple_trailing_empty_fields(self):
+        path = self._file("""
+@relation 'surplus-empty-fields -C -1'
+@attribute amount numeric
+@attribute label0 {0,1}
+@data
+2.5,1,,
+""")
+        with self.assertRaisesRegex(
+            ValueError, "expected 2 values, received 4"
+        ):
+            list(iter_arff_rows(path))
+
 
 if __name__ == "__main__":
     unittest.main()
