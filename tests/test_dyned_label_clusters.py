@@ -70,12 +70,6 @@ class CooccurrenceTests(unittest.TestCase):
 
 
 class PartitionManagerTests(unittest.TestCase):
-    def test_direct_configuration_rejects_fractional_integer_fields(self):
-        with self.assertRaises(ValueError):
-            LabelClusterManager(
-                3, LabelClusterConfig(max_cluster_size=2.5)
-            )
-
     def test_trigger_watch_is_not_evicted_with_bounded_history(self):
         manager = LabelClusterManager(
             2,

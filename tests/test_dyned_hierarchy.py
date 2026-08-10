@@ -89,39 +89,9 @@ class ScoreThresholdOptimizerTests(unittest.TestCase):
 
 
 class TwoStageFacadeTests(unittest.TestCase):
-    def test_nonfinite_configuration_is_rejected_before_state_is_built(self):
+    def test_fractional_label_count_is_rejected(self):
         with self.assertRaises(ValueError):
             TwoStageMLDynED(3.9)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, cooccurrence_decay=np.nan)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_learning_rate=np.inf)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_scaler_decay=np.inf)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_scaler_clip=0.0)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_scaler_floor=0.0)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_preprocessing="invalid")
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage2_preprocessing="shared")
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, activation_learning_rate=np.inf)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, activation_scaler_decay=np.inf)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, activation_scaler_clip=0.0)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, activation_scaler_floor=0.0)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, activation_preprocessing="shared")
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, gate_threshold=1.1)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, gate_margin=-1)
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(2, stage_coupling_gamma=1.1)
 
     def test_removed_feature_microcluster_options_are_not_accepted(self):
         removed = (

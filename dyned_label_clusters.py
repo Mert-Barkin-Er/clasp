@@ -124,77 +124,6 @@ class LabelClusterConfig:
     freeze_after_warmup: bool = False
     nursery_min_label_mass: Optional[float] = None
 
-    def validate(self) -> None:
-        numeric = (
-            self.decay_rate,
-            self.confidence,
-            self.global_min_effective_samples,
-            self.cluster_min_effective_samples,
-            self.resolution,
-            self.edge_threshold,
-        )
-        if self.nursery_min_label_mass is not None:
-            numeric += (self.nursery_min_label_mass,)
-        if not all(math.isfinite(float(value)) for value in numeric):
-            raise ValueError("Numeric cluster configuration values must be finite.")
-        if self.decay_rate < 0.0:
-            raise ValueError("decay_rate must be non-negative.")
-        if not 0.0 < self.confidence < 1.0:
-            raise ValueError("confidence must lie strictly between 0 and 1.")
-        if self.global_min_effective_samples <= 0.0:
-            raise ValueError("global_min_effective_samples must be positive.")
-        if self.cluster_min_effective_samples <= 0.0:
-            raise ValueError("cluster_min_effective_samples must be positive.")
-        for name, value, minimum in (
-            ("max_cluster_size", self.max_cluster_size, 1),
-            ("louvain_seed", self.louvain_seed, 0),
-            ("trigger_history_size", self.trigger_history_size, 1),
-        ):
-            number = float(value)
-            if (not math.isfinite(number) or not number.is_integer() or
-                    number < minimum):
-                qualifier = "positive" if minimum == 1 else "non-negative"
-                raise ValueError("%s must be a %s integer." % (
-                    name, qualifier
-                ))
-        if self.resolution <= 0.0:
-            raise ValueError("resolution must be positive.")
-        if self.cluster_method not in {
-            "auto", "louvain", "greedy_modularity", "random_matched"
-        }:
-            raise ValueError(
-                "cluster_method must be 'auto', 'louvain', "
-                "'greedy_modularity', or 'random_matched'."
-            )
-        if self.edge_threshold < 0.0:
-            raise ValueError("edge_threshold must be non-negative.")
-        if (
-            self.forced_recluster_interval is not None
-            and (
-                not math.isfinite(float(self.forced_recluster_interval))
-                or not float(self.forced_recluster_interval).is_integer()
-                or self.forced_recluster_interval < 1
-            )
-        ):
-            raise ValueError("forced_recluster_interval must be positive or None.")
-        if (
-            self.disarmed_warning_after_samples is not None
-            and (
-                not math.isfinite(float(self.disarmed_warning_after_samples))
-                or not float(self.disarmed_warning_after_samples).is_integer()
-                or self.disarmed_warning_after_samples < 1
-            )
-        ):
-            raise ValueError(
-                "disarmed_warning_after_samples must be positive or None."
-            )
-        if (
-            self.nursery_min_label_mass is not None
-            and self.nursery_min_label_mass <= 0.0
-        ):
-            raise ValueError("nursery_min_label_mass must be positive or None.")
-
-
 class WeightedHoeffdingMean:
     """Exponentially weighted mean with a one-sided Hoeffding trigger.
 
@@ -637,7 +566,6 @@ class LabelClusterManager:
             raise ValueError("n_labels must be positive.")
         self.n_labels = int(numeric_n_labels)
         self.config = config if config is not None else LabelClusterConfig()
-        self.config.validate()
         self.cooccurrence = LazyDecayedCooccurrence(
             n_labels=self.n_labels, decay_rate=self.config.decay_rate
         )

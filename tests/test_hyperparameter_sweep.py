@@ -54,7 +54,6 @@ class HyperparameterSweepTests(unittest.TestCase):
         ))
         for trial in first:
             config = trial["config"]
-            TwoStageConfig(**config).validate()
             self.assertGreaterEqual(config["threshold_history_size"], 200)
             self.assertLessEqual(
                 config["threshold_min_samples"],

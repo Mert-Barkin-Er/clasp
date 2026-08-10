@@ -30,12 +30,7 @@ def load_config(path):
             "The JSON must be a config object or contain a 'config' object."
         )
 
-    try:
-        config = TwoStageConfig(**config_values)
-        config.validate()
-    except (TypeError, ValueError) as exc:
-        raise ValueError("The saved configuration is not valid: %s" % exc) from exc
-    return config
+    return TwoStageConfig(**config_values)
 
 
 def select_datasets(datasets_path, requested):

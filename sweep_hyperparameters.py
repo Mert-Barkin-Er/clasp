@@ -182,7 +182,7 @@ def _config_signature(config):
 
 def build_trial_configs(n_trials, space_name="core", search_seed=42,
                         model_seed=42):
-    """Build unique validated configs, always including the default first."""
+    """Build unique configs, always including the default first."""
     n_trials = int(n_trials)
     if n_trials < 1:
         raise ValueError("n_trials must be positive")
@@ -191,7 +191,7 @@ def build_trial_configs(n_trials, space_name="core", search_seed=42,
     if int(search_seed) < 0 or int(model_seed) < 0:
         raise ValueError("search_seed and model_seed must be non-negative")
 
-    base = asdict(TwoStageConfig(random_state=int(model_seed)).validate())
+    base = asdict(TwoStageConfig(random_state=int(model_seed)))
     space = SEARCH_SPACES[space_name]
     rng = random.Random(int(search_seed))
     configs = [base]
@@ -206,12 +206,12 @@ def build_trial_configs(n_trials, space_name="core", search_seed=42,
             candidate[name] = rng.choice(values)
         if not _valid_interactions(candidate):
             continue
-        validated = asdict(TwoStageConfig(**candidate).validate())
-        signature = _config_signature(validated)
+        sampled = asdict(TwoStageConfig(**candidate))
+        signature = _config_signature(sampled)
         if signature in signatures:
             continue
         signatures.add(signature)
-        configs.append(validated)
+        configs.append(sampled)
 
     if len(configs) != n_trials:
         raise RuntimeError(

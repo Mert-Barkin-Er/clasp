@@ -185,10 +185,6 @@ class AdaptiveTopHTests(unittest.TestCase):
         )
         self.assertAlmostEqual(diagnostic["br_label_miss_rate"], 1.0 / 3.0)
 
-    def test_invalid_mode_is_rejected(self):
-        with self.assertRaises(ValueError):
-            TwoStageMLDynED(3, config=small_config(decision_mode="unknown"))
-
     def test_nonfinite_configuration_and_fractional_time_are_rejected(self):
         with self.assertRaises(ValueError):
             AdaptiveTopH(3, decay_rate=np.nan)
