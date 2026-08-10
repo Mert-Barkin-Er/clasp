@@ -792,20 +792,7 @@ class TwoStageMLDynED:
         a trusted source.  A runtime drift callback omitted during serialization
         can be rebound explicitly with ``stage2_drift_response``.
         """
-        try:
-            model = pickle.loads(payload)
-        except AttributeError as error:
-            removed_types = (
-                "Stage1MicroClusterPredictor",
-                "MicroCluster",
-                "OnlineFeatureStandardizer",
-            )
-            if any(name in str(error) for name in removed_types):
-                raise ValueError(
-                    "Legacy feature-micro-cluster checkpoints are "
-                    "incompatible with this no-feature-clusters architecture."
-                ) from error
-            raise
+        model = pickle.loads(payload)
         if not isinstance(model, cls):
             raise TypeError("Serialized payload is not a TwoStageMLDynED model.")
         if (getattr(model, "architecture_version", None) !=

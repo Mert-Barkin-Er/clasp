@@ -90,9 +90,9 @@ restored = TwoStageMLDynED.loads(payload)
 ```
 
 `loads` uses Python pickle and must therefore receive only trusted payloads.
-Checkpoints created by the earlier feature-micro-cluster architecture are
-rejected explicitly because feature-micro-cluster routing state cannot be
-migrated safely to the online logistic cluster activators.
+Checkpoints created by the earlier feature-micro-cluster architecture are not
+loadable because that routing state cannot be migrated safely to the online
+logistic cluster activators.
 
 ## Evaluation runners
 

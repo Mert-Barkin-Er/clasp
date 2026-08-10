@@ -486,13 +486,6 @@ class TwoStageFacadeTests(unittest.TestCase):
         ):
             TwoStageMLDynED.loads(payload)
 
-    def test_removed_feature_cluster_class_is_rejected_during_unpickle(self):
-        payload = b"cdyned_two_stage\nStage1MicroClusterPredictor\n."
-        with self.assertRaisesRegex(
-            ValueError, "feature-micro-cluster checkpoints"
-        ):
-            TwoStageMLDynED.loads(payload)
-
     def test_ungated_v1_checkpoint_is_rejected(self):
         model = TwoStageMLDynED(3, config=small_config())
         model.architecture_version = "no_feature_clusters_v1"
