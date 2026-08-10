@@ -1,7 +1,5 @@
 """Streaming ARFF schema inspection and row decoding without densifying files."""
 
-from __future__ import division
-
 import csv
 import re
 from dataclasses import dataclass

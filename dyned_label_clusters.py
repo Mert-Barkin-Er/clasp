@@ -233,7 +233,6 @@ class WeightedHoeffdingMean:
         self.baseline: Optional[float] = None
         self.baseline_bound: Optional[float] = None
         self.armed = False
-        self.armed_at: Optional[int] = None
         self.disarmed_since: Optional[int] = sample_index
         self.warning_emitted = False
 
@@ -267,7 +266,6 @@ class WeightedHoeffdingMean:
             self.baseline = self.mean
             self.baseline_bound = self.bound
             self.armed = True
-            self.armed_at = sample_index
 
     @property
     def mean(self) -> Optional[float]:

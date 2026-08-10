@@ -1,7 +1,6 @@
 import json
 import pickle
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 
@@ -148,15 +147,8 @@ class TwoStageFacadeTests(unittest.TestCase):
                     TwoStageConfig(**{name: 0})
 
     def test_public_facade_has_no_feature_microcluster_state(self):
-        with patch(
-            "dyned_two_stage.Stage1MicroClusterPredictor.__init__",
-            side_effect=AssertionError("feature micro-clusters were constructed"),
-        ), patch(
-            "dyned_two_stage.Stage1MicroClusterPredictor.train",
-            side_effect=AssertionError("feature micro-clusters were updated"),
-        ):
-            model = TwoStageMLDynED(2, config=small_config())
-            model.learn_one([0.0], [1, 0])
+        model = TwoStageMLDynED(2, config=small_config())
+        model.learn_one([0.0], [1, 0])
 
         self.assertIs(model.model.stage1, model.model.activation)
         self.assertTrue(hasattr(model.model, "gate_tracker"))
@@ -181,7 +173,6 @@ class TwoStageFacadeTests(unittest.TestCase):
             model.model.activation.feature_scaler.scale_floor, 0.01
         )
         self.assertEqual(model.config.stage2_preprocessing, "sparse_rms")
-        self.assertEqual(model.model.stage2_input_source, "raw")
         self.assertEqual(model.model.stage2.preprocessing, "sparse_rms")
         self.assertEqual(model.model.stage2.feature_scaler.decay_rate, 0.0)
         self.assertEqual(model.model.stage2.feature_scaler.scale_floor, 0.01)
@@ -255,8 +246,8 @@ class TwoStageFacadeTests(unittest.TestCase):
         labels = ([1, 1, 0, 0], [0, 0, 1, 1]) * 3
         for index, y in enumerate(labels):
             x = [float(index % 2), float(index)]
-            prediction = model.predict(x)
-            model.learn_one(x, y, y_pred=prediction)
+            trace = model.predict_detailed(x)
+            model.learn_one(x, y, prediction_trace=trace)
 
         parts = {frozenset(part) for part in model.partition}
         self.assertEqual(
@@ -485,11 +476,18 @@ class TwoStageFacadeTests(unittest.TestCase):
             model.predict_scores([0.4, 0.6]),
         )
 
-    def test_legacy_feature_cluster_checkpoint_is_rejected(self):
+    def test_checkpoint_without_architecture_version_is_rejected(self):
         model = TwoStageMLDynED(3, config=small_config())
         model.learn_one([0.0, 1.0], [1, 0, 0])
         del model.architecture_version
         payload = pickle.dumps(model, protocol=pickle.HIGHEST_PROTOCOL)
+        with self.assertRaisesRegex(
+            ValueError, "feature-micro-cluster checkpoints"
+        ):
+            TwoStageMLDynED.loads(payload)
+
+    def test_removed_feature_cluster_class_is_rejected_during_unpickle(self):
+        payload = b"cdyned_two_stage\nStage1MicroClusterPredictor\n."
         with self.assertRaisesRegex(
             ValueError, "feature-micro-cluster checkpoints"
         ):

@@ -334,16 +334,6 @@ def load_rankings(folder):
     return rankings
 
 
-def load_comparisons(folder):
-    comparisons = {}
-    for fname in sorted(os.listdir(folder)):
-        if fname.startswith('comparison_') and fname.endswith('.csv'):
-            metric = fname.replace('comparison_', '').replace('.csv', '')
-            df = pd.read_csv(os.path.join(folder, fname), index_col=0)
-            comparisons[metric] = df
-    return comparisons
-
-
 def compare_rankings(folder_old, folder_new):
     rankings_old = load_rankings(folder_old)
     rankings_new = load_rankings(folder_new)

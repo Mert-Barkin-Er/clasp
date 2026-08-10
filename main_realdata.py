@@ -1,7 +1,5 @@
-import csv
 import io
 from itertools import islice
-import re
 import argparse
 import numpy as np
 import pandas as pd
@@ -16,11 +14,6 @@ from datetime import datetime
 from tqdm import tqdm
 import traceback
 
-try:
-    import arff as liac_arff  # For sparse ARFF support
-except ModuleNotFoundError:
-    liac_arff = None
-
 
 PARALLEL_DATASET_WORKERS = max(1, min(
     int(os.getenv("MLDYNED_DATASET_WORKERS", "1")),
@@ -34,135 +27,6 @@ def safe_divide(numer, denom):
     numer = np.asarray(numer, dtype=float)
     denom = np.asarray(denom, dtype=float)
     return np.divide(numer, denom, out=np.zeros_like(numer, dtype=float), where=denom != 0)
-
-
-def parse_attribute_line(line):
-    match = re.match(r"@attribute\s+('.*?'|\".*?\"|\S+)\s+(.+)", line, flags=re.IGNORECASE)
-    if match is None:
-        raise ValueError(f"Could not parse ARFF attribute line: {line}")
-
-    name = match.group(1).strip().strip("'\"")
-    atype = match.group(2).strip()
-    if atype.startswith('{') and atype.endswith('}'):
-        return name, [v.strip().strip("'\"") for v in atype[1:-1].split(',')]
-    return name, atype.lower()
-
-
-def parse_arff_value(value):
-    value = str(value).strip().strip("'\"")
-    return 0 if value in {'', '?'} else value
-
-
-def relation_label_count(relation, n_attrs):
-    """Return a signed label count: positive=first, negative=last."""
-    relation = str(relation or '').strip().strip("'\"")
-
-    reorder_match = re.search(
-        r"Reorder-R(\d+)-(\d+),1-(\d+)",
-        relation,
-        flags=re.IGNORECASE
-    )
-    if reorder_match is not None:
-        start, end, _ = (int(v) for v in reorder_match.groups())
-        label_count = end - start + 1
-        if 0 < label_count < n_attrs:
-            return label_count
-
-    class_count_match = re.search(
-        r"(?:^|[\s:])-C\s+(-?\d+)(?:\D|$)",
-        relation,
-        flags=re.IGNORECASE
-    )
-    if class_count_match is not None:
-        signed_count = int(class_count_match.group(1))
-        if 0 < abs(signed_count) < n_attrs:
-            return signed_count
-
-    return None
-
-
-def is_label_name(name):
-    return re.match(r"^(class|label)[-_]?\d", str(name), re.IGNORECASE) is not None
-
-
-def split_all_binary_columns(attr_names, relation):
-    signed_count = relation_label_count(relation, len(attr_names))
-    if signed_count is not None:
-        label_count = abs(signed_count)
-        if signed_count > 0:
-            return attr_names[label_count:], attr_names[:label_count]
-        return attr_names[:-label_count], attr_names[-label_count:]
-
-    label_cols = [name for name in attr_names if is_label_name(name)]
-    if 0 < len(label_cols) < len(attr_names):
-        label_set = set(label_cols)
-        feature_cols = [name for name in attr_names if name not in label_set]
-        return feature_cols, label_cols
-
-    feature_cols = [
-        name for name in attr_names
-        if re.match(r'^Cluster\d+$', name, re.IGNORECASE)
-    ]
-    if feature_cols:
-        feature_set = set(feature_cols)
-        label_cols = [name for name in attr_names if name not in feature_set]
-        return feature_cols, label_cols
-
-    return [], list(attr_names)
-
-
-def load_arff_without_liac(filepath):
-    relation = ''
-    attr_names = []
-    attr_types = []
-    rows = []
-    in_data = False
-
-    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith('%'):
-                continue
-
-            lower = line.lower()
-            if not in_data:
-                if lower.startswith('@relation'):
-                    relation = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ''
-                elif lower.startswith('@attribute'):
-                    name, atype = parse_attribute_line(line)
-                    attr_names.append(name)
-                    attr_types.append(atype)
-                elif lower.startswith('@data'):
-                    in_data = True
-                continue
-
-            if line.startswith('{') and line.endswith('}'):
-                dense_row = [0] * len(attr_names)
-                sparse_items = line[1:-1].strip()
-                if sparse_items:
-                    for item in sparse_items.split(','):
-                        idx_text, _, value = item.strip().partition(' ')
-                        if idx_text:
-                            dense_row[int(idx_text)] = parse_arff_value(value)
-                rows.append(dense_row)
-            else:
-                row = next(csv.reader([line], skipinitialspace=True))
-                rows.append([parse_arff_value(v) for v in row])
-
-    return pd.DataFrame(rows, columns=attr_names), attr_names, attr_types, relation
-
-
-def load_single_arff(filepath):
-    """Compatibility loader using the same strict schema as the stream path."""
-    schema = inspect_arff_schema(filepath)
-    rows = list(iter_arff_rows(filepath, schema))
-    if rows:
-        X = np.stack([features for features, _ in rows])
-        Y = np.stack([labels for _, labels in rows])
-    else:
-        X = np.empty((0, schema.n_features), dtype=np.float64)
-        Y = np.empty((0, schema.n_labels), dtype=np.int8)
-    return X, Y, list(schema.feature_names), list(schema.label_names)
 
 
 def experiment_variant(config):
@@ -283,9 +147,7 @@ def run_experiment_realdata(
         y_pred = trace.prediction
         scores = trace.combined_scores
         metric_tracker.update(y_true, y_pred, scores)
-        model.learn_one(
-            x, y_true, y_pred=y_pred, prediction_trace=trace
-        )
+        model.learn_one(x, y_true, prediction_trace=trace)
 
     metrics = metric_tracker.compute()
     n_total = metrics.pop("n_samples")

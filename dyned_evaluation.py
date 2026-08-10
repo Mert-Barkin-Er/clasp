@@ -1,7 +1,5 @@
 """Bounded-memory prequential metrics for multilabel streams."""
 
-from __future__ import division
-
 import warnings
 
 import numpy as np

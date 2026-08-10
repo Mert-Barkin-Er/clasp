@@ -394,7 +394,6 @@ class TwoStageMLDynED:
         self._training_samples_counted = 0
         self.serialization_callback_omitted = False
         self._seen_positive_labels = set()
-        self._nursery_labels = set()
 
     @property
     def partition(self):
@@ -569,7 +568,6 @@ class TwoStageMLDynED:
     def _initialize_nursery_models(self):
         nursery = set(range(self.n_labels)) - self._seen_positive_labels
         self.model.stage2.reset_labels(nursery)
-        self._nursery_labels = nursery
 
     def _handle_partition_event(self, event):
         same_width = len(event.old_parts) == len(event.new_parts)
@@ -610,19 +608,13 @@ class TwoStageMLDynED:
         self.partition_manager.watch_trigger_fires_from(sample_index)
         return self
 
-    def learn_one(self, x, y, y_pred=None, prediction_trace=None,
+    def learn_one(self, x, y, prediction_trace=None,
                   record_metrics=True):
         features = self._validate_features(x)
         labels = self._validate_labels(y)
         trace = prediction_trace
         if not self._trace_matches(trace, features):
             trace = self._trace_for(features)
-        if y_pred is not None:
-            supplied = self._validate_labels(y_pred)
-            # A caller may deliberately evaluate a different decision rule;
-            # diagnostic attribution still uses the emitted trace.
-            del supplied
-
         if record_metrics:
             self._record_prediction_diagnostics(trace, labels)
 
@@ -677,7 +669,6 @@ class TwoStageMLDynED:
             self.learn_one(
                 x,
                 y,
-                y_pred=trace.prediction,
                 prediction_trace=trace,
                 record_metrics=False,
             )
@@ -801,7 +792,20 @@ class TwoStageMLDynED:
         a trusted source.  A runtime drift callback omitted during serialization
         can be rebound explicitly with ``stage2_drift_response``.
         """
-        model = pickle.loads(payload)
+        try:
+            model = pickle.loads(payload)
+        except AttributeError as error:
+            removed_types = (
+                "Stage1MicroClusterPredictor",
+                "MicroCluster",
+                "OnlineFeatureStandardizer",
+            )
+            if any(name in str(error) for name in removed_types):
+                raise ValueError(
+                    "Legacy feature-micro-cluster checkpoints are "
+                    "incompatible with this no-feature-clusters architecture."
+                ) from error
+            raise
         if not isinstance(model, cls):
             raise TypeError("Serialized payload is not a TwoStageMLDynED model.")
         if (getattr(model, "architecture_version", None) !=

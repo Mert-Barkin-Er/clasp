@@ -71,9 +71,7 @@ def run_experiment(
         trace = model.predict_detailed(x)
         y_pred = trace.prediction
         metrics_tracker.update(y_true, y_pred, trace.combined_scores)
-        model.learn_one(
-            x, y_true, y_pred=y_pred, prediction_trace=trace
-        )
+        model.learn_one(x, y_true, prediction_trace=trace)
         n_preq += 1
 
         if n_preq % 10000 == 0:

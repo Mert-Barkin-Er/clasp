@@ -9,10 +9,8 @@ from dyned_two_stage import (
     GateWidthTracker,
     OnlineBinaryRelevance,
     OnlineClusterActivation,
-    OnlineFeatureStandardizer,
     OnlineRMSScaler,
     OnlineSparseRMSScaler,
-    Stage1MicroClusterPredictor,
     TwoStageLabelClusterModel,
     TwoStagePrediction,
     combine_two_stage_scores,
@@ -22,20 +20,6 @@ from dyned_two_stage import (
 
 
 class StandardizerTests(unittest.TestCase):
-    def test_transform_is_read_only_and_update_uses_past_state(self):
-        scaler = OnlineFeatureStandardizer(n_features=2, decay_rate=0.0)
-        np.testing.assert_array_equal(scaler.transform([3.0, 4.0]), [3.0, 4.0])
-        scaler.update([1.0, 2.0], timestamp=1)
-        before = pickle.dumps(scaler)
-        np.testing.assert_array_equal(scaler.transform([3.0, 4.0]), [2.0, 2.0])
-        self.assertEqual(before, pickle.dumps(scaler))
-
-        scaler.update([3.0, 6.0], timestamp=2)
-        mean, variance = scaler.mean_variance()
-        np.testing.assert_allclose(mean, [2.0, 4.0])
-        np.testing.assert_allclose(variance, [1.0, 4.0])
-        self.assertEqual(scaler.diagnostics()["decay_rate"], 0.0)
-
     def test_decayed_mean_effective_sample_size_and_bound(self):
         tracker = DecayedMean(decay_rate=0.0, delta=0.05)
         tracker.update(0.0, 1)
@@ -168,191 +152,6 @@ class StandardizerTests(unittest.TestCase):
         np.testing.assert_array_equal(scaler.transform([1.0]), [0.0])
         np.testing.assert_array_equal(scaler.binary_reference, [1.0])
 
-
-class Stage1Tests(unittest.TestCase):
-    def test_scaler_decay_is_independent_from_microcluster_decay(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            2, partition=partition, decay_rate=1.0,
-            standardizer_decay=0.0, mature_weight=0.0, theta=100.0,
-        )
-        stage1.train([0.0], [1, 0], partition)
-        stage1.train([2.0], [0, 1], partition)
-
-        self.assertEqual(stage1.decay_rate, 1.0)
-        self.assertEqual(stage1.standardizer.decay_rate, 0.0)
-        self.assertEqual(stage1.standardizer.weight, 2.0)
-        self.assertAlmostEqual(stage1.micro_clusters[0].weight, 1.5)
-        diagnostics = stage1.diagnostics()
-        self.assertEqual(diagnostics["feature_decay"], 1.0)
-        self.assertEqual(diagnostics["feature_scaler_decay"], 0.0)
-
-    def test_direct_stage1_default_retains_legacy_decay_coupling(self):
-        stage1 = Stage1MicroClusterPredictor(2, decay_rate=0.25)
-        self.assertEqual(stage1.decay_rate, 0.25)
-        self.assertEqual(stage1.standardizer.decay_rate, 0.25)
-
-    def test_nonfinite_scaler_decay_is_rejected(self):
-        with self.assertRaises(ValueError):
-            Stage1MicroClusterPredictor(2, standardizer_decay=np.nan)
-        with self.assertRaises(ValueError):
-            Stage1MicroClusterPredictor(2, standardizer_decay=np.inf)
-
-    def test_default_prediction_decay_uses_next_arrival_timestamp(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            2, partition=partition, decay_rate=1.0,
-            mature_weight=0.75, theta=1.0, standardize=False,
-        )
-        stage1.train([0.0], [1, 0], partition)
-        np.testing.assert_array_equal(
-            stage1.predict_scores([0.0], partition), [0.0, 0.0]
-        )
-
-    def test_nearest_mature_cluster_scores_are_normalized(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=0.0,
-            k_neighbors=1,
-            mature_weight=1.0,
-            theta=0.01,
-            binary_features=True,
-        )
-        stage1.train([0.0], [1, 0], partition)
-        stage1.train([10.0], [0, 1], partition)
-
-        np.testing.assert_allclose(stage1.predict_scores([0.0], partition), [1.0, 0.0])
-        np.testing.assert_allclose(stage1.predict_scores([10.0], partition), [0.0, 1.0])
-        scores = stage1.predict_scores([5.0], partition)
-        self.assertTrue(np.all(scores >= 0.0))
-        self.assertTrue(np.all(scores <= 1.0))
-
-    def test_neighbor_weights_are_normalized_not_summed(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=0.0,
-            k_neighbors=2,
-            mature_weight=1.0,
-            theta=0.01,
-            binary_features=True,
-        )
-        stage1.train([0.0], [1, 0], partition)
-        stage1.train([10.0], [0, 1], partition)
-        np.testing.assert_allclose(
-            stage1.predict_scores([5.0], partition), [0.5, 0.5]
-        )
-
-    def test_scores_use_decayed_cluster_weight_and_maturity(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=1.0,
-            k_neighbors=1,
-            mature_weight=1.5,
-            theta=1.0,
-            binary_features=True,
-        )
-        stage1.train([0.0], [1, 0], partition)
-        stage1.train([0.0], [0, 1], partition)
-        cluster = stage1.micro_clusters[0]
-        self.assertAlmostEqual(cluster.weight, 1.5)
-        np.testing.assert_allclose(cluster.p_meta, [1.0 / 3.0, 2.0 / 3.0])
-        np.testing.assert_allclose(
-            stage1.predict_scores_transformed([0.0], partition, timestamp=2),
-            [1.0 / 3.0, 2.0 / 3.0],
-        )
-        before = pickle.dumps(stage1)
-        np.testing.assert_array_equal(
-            stage1.predict_scores_transformed([0.0], partition, timestamp=3),
-            [0.0, 0.0],
-        )
-        self.assertEqual(before, pickle.dumps(stage1))
-
-    def test_normalized_scores_respect_unequal_neighbor_weights(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=0.0,
-            k_neighbors=2,
-            mature_weight=1.0,
-            theta=0.01,
-            binary_features=True,
-        )
-        for _ in range(3):
-            stage1.train([0.0], [1, 0], partition)
-        stage1.train([10.0], [0, 1], partition)
-        np.testing.assert_allclose(
-            stage1.predict_scores([5.0], partition), [0.75, 0.25]
-        )
-
-    def test_partition_remap_uses_clipped_sum_of_label_marginals(self):
-        old = ((0,), (1,), (2,))
-        new = ((0, 1), (2,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=3,
-            partition=old,
-            decay_rate=0.0,
-            k_neighbors=1,
-            mature_weight=1.0,
-            theta=10.0,
-            binary_features=True,
-        )
-        stage1.train([0.0], [1, 1, 0], old)
-        stage1.train([0.0], [1, 0, 1], old)
-        stage1.on_partition_change(old, new, moved_labels=(1,))
-        cluster = stage1.micro_clusters[0]
-        # Label marginals are [1, .5, .5]; union approximation clips 1.5.
-        np.testing.assert_allclose(cluster.p_meta, [1.0, 0.5])
-
-    def test_update_tries_mature_cluster_before_closer_immature_cluster(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=0.0,
-            k_neighbors=1,
-            mature_weight=2.0,
-            theta=4.8,
-            binary_features=True,
-        )
-        stage1.train([10.0], [0, 1], partition)  # immature cluster A
-        stage1.train([0.0], [1, 0], partition)   # A rejects: cluster B
-        stage1.train([0.0], [1, 0], partition)   # B becomes mature
-        stage1.train([9.9], [0, 1], partition)   # mature B is tried first
-
-        by_identifier = {
-            cluster.identifier: cluster for cluster in stage1.micro_clusters
-        }
-        self.assertEqual(by_identifier[0].weight, 1.0)
-        self.assertEqual(by_identifier[1].weight, 3.0)
-
-    def test_radius_is_maximum_feature_standard_deviation(self):
-        partition = ((0,), (1,))
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=2,
-            partition=partition,
-            decay_rate=0.0,
-            mature_weight=1.0,
-            theta=1.0,
-            binary_features=True,
-        )
-        stage1.train([0.0, 0.0], [1, 0], partition)
-        stage1.train([1.0, 1.0], [1, 0], partition)
-        self.assertAlmostEqual(stage1.micro_clusters[0].radius, 0.5)
-
-    def test_single_cluster_is_always_active(self):
-        stage1 = Stage1MicroClusterPredictor(
-            n_labels=3, partition=((0, 1, 2),), binary_features=True
-        )
-        np.testing.assert_array_equal(
-            stage1.predict_scores([999.0], ((0, 1, 2),)), [1.0]
-        )
 
 
 class GateTests(unittest.TestCase):
@@ -699,7 +498,7 @@ class OrchestratorTests(unittest.TestCase):
             2, partition=((0, 1),), n_features=1,
             stage2_kwargs={"preprocessing": "sparse_rms"},
         )
-        self.assertEqual(model.stage2_input_source, "raw")
+        self.assertEqual(model.diagnostics()["stage2_input_source"], "raw")
         self.assertTrue(model.stage2.conditional_training)
 
     def test_partition_change_migrates_activators_and_stage2_models(self):
