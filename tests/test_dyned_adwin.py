@@ -51,6 +51,11 @@ class FakeMultiflowADWIN:
         return self._change
 
 
+class BrokenUpdateRiverADWIN(FakeRiverADWIN):
+    def update(self, value):
+        raise RuntimeError("update state is broken")
+
+
 def fake_package(name):
     package = types.ModuleType(name)
     package.__path__ = []
@@ -122,6 +127,53 @@ class ADWINDetectorTests(unittest.TestCase):
             self.assertEqual(detector.width, 2.0)
             self.assertEqual(detector.estimation, 0.5)
 
+    def test_falls_back_when_river_has_a_numpy_abi_error(self):
+        multiflow_package = fake_package("skmultiflow")
+        multiflow_drift = types.ModuleType("skmultiflow.drift_detection")
+        multiflow_drift.ADWIN = FakeMultiflowADWIN
+        multiflow_package.drift_detection = multiflow_drift
+
+        def import_backend(name):
+            if name == "river.drift":
+                raise ValueError(
+                    "numpy.dtype size changed, may indicate binary "
+                    "incompatibility"
+                )
+            if name == "skmultiflow.drift_detection":
+                return multiflow_drift
+            raise ModuleNotFoundError(name)
+
+        with mock.patch("dyned_adwin.importlib.import_module",
+                        side_effect=import_backend):
+            detector = ADWINDetector(delta=0.03, clock=11)
+
+        self.assertEqual(detector.backend, "scikit-multiflow")
+        self.assertEqual(FakeMultiflowADWIN.instances[0].clock, 11)
+        self.assertTrue(detector.update(0.9))
+
+    def test_falls_back_when_river_constructor_fails(self):
+        class BrokenRiverADWIN:
+            def __init__(self, **_kwargs):
+                raise OSError("native River extension cannot load")
+
+        river_drift = types.ModuleType("river.drift")
+        river_drift.ADWIN = BrokenRiverADWIN
+        multiflow_drift = types.ModuleType("skmultiflow.drift_detection")
+        multiflow_drift.ADWIN = FakeMultiflowADWIN
+
+        def import_backend(name):
+            return {
+                "river.drift": river_drift,
+                "skmultiflow.drift_detection": multiflow_drift,
+            }[name]
+
+        with mock.patch("dyned_adwin.importlib.import_module",
+                        side_effect=import_backend):
+            detector = ADWINDetector(clock=9)
+
+        self.assertEqual(detector.backend, "scikit-multiflow")
+        self.assertEqual(FakeMultiflowADWIN.instances[0].clock, 9)
+
     def test_fresh_returns_an_empty_detector_with_the_same_parameters(self):
         with self._fake_backends(river=True, multiflow=False):
             detector = ADWINDetector(delta=0.04, clock=5)
@@ -174,6 +226,52 @@ class ADWINDetectorTests(unittest.TestCase):
         with self._fake_backends(river=False, multiflow=False):
             with self.assertRaisesRegex(ImportError, "install.*river"):
                 ADWINDetector()
+
+    def test_both_backend_failures_are_reported(self):
+        def import_backend(name):
+            if name == "river.drift":
+                raise ValueError("numpy.dtype size changed")
+            raise ModuleNotFoundError("no module named skmultiflow")
+
+        with mock.patch("dyned_adwin.importlib.import_module",
+                        side_effect=import_backend):
+            with self.assertRaises(ImportError) as raised:
+                ADWINDetector()
+
+        message = str(raised.exception)
+        self.assertIn("River failed with ValueError", message)
+        self.assertIn("numpy.dtype size changed", message)
+        self.assertIn("scikit-multiflow failed with ModuleNotFoundError", message)
+        self.assertIsInstance(raised.exception.__cause__, ModuleNotFoundError)
+
+    def test_selected_backend_update_errors_are_not_hidden(self):
+        river_package = fake_package("river")
+        river_drift = types.ModuleType("river.drift")
+        river_drift.ADWIN = BrokenUpdateRiverADWIN
+        river_package.drift = river_drift
+        with mock.patch.dict(sys.modules, {
+            "river": river_package,
+            "river.drift": river_drift,
+        }):
+            detector = ADWINDetector()
+            with self.assertRaisesRegex(RuntimeError, "update state"):
+                detector.update(0.5)
+
+        self.assertEqual(len(FakeMultiflowADWIN.instances), 0)
+
+    def test_resource_failures_are_not_masked_by_backend_fallback(self):
+        attempted = []
+
+        def import_backend(name):
+            attempted.append(name)
+            raise MemoryError("out of memory")
+
+        with mock.patch("dyned_adwin.importlib.import_module",
+                        side_effect=import_backend):
+            with self.assertRaisesRegex(MemoryError, "out of memory"):
+                ADWINDetector()
+
+        self.assertEqual(attempted, ["river.drift"])
 
     def test_real_adwin_detects_a_clear_mean_shift_when_available(self):
         try:

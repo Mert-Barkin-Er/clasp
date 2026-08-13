@@ -15,6 +15,15 @@ from typing import Any, Dict
 
 DEFAULT_DELTA = 0.002
 DEFAULT_CLOCK = 32
+_BACKEND_INITIALIZATION_ERRORS = (
+    ImportError,
+    AttributeError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+    SystemError,
+)
 
 
 def _validated_delta(value: Any) -> float:
@@ -86,35 +95,50 @@ class ADWINDetector:
         self._drift_detected = False
 
     def _build_detector(self):
+        river_error = None
         try:
             river_drift = importlib.import_module("river.drift")
             river_adwin = river_drift.ADWIN
-        except (ImportError, AttributeError):
-            river_adwin = None
-
-        if river_adwin is not None:
             detector = river_adwin(delta=self.delta, clock=self.clock)
             return "river", detector
+        except _BACKEND_INITIALIZATION_ERRORS as error:
+            # Optional native extensions can fail even when the package is
+            # installed, for example when River was compiled against a
+            # different NumPy ABI.  Treat the complete setup as one backend
+            # probe and let the supported fallback have a chance to start.
+            river_error = error
 
         try:
             multiflow_drift = importlib.import_module(
                 "skmultiflow.drift_detection"
             )
             multiflow_adwin = multiflow_drift.ADWIN
-        except (ImportError, AttributeError) as error:
-            raise ImportError(
-                "ADWIN requires River or scikit-multiflow; install the "
-                "'river' package (preferred)."
-            ) from error
-
-        detector = multiflow_adwin(delta=self.delta)
-        set_clock = getattr(detector, "set_clock", None)
-        if not callable(set_clock):
-            raise RuntimeError(
-                "The installed scikit-multiflow ADWIN does not support clock"
+            detector = multiflow_adwin(delta=self.delta)
+            set_clock = getattr(detector, "set_clock", None)
+            if not callable(set_clock):
+                raise RuntimeError(
+                    "the ADWIN implementation does not support set_clock"
+                )
+            set_clock(self.clock)
+            return "scikit-multiflow", detector
+        except _BACKEND_INITIALIZATION_ERRORS as multiflow_error:
+            river_failure = self._backend_failure("River", river_error)
+            multiflow_failure = self._backend_failure(
+                "scikit-multiflow", multiflow_error
             )
-        set_clock(self.clock)
-        return "scikit-multiflow", detector
+            raise ImportError(
+                "ADWIN could not initialize either supported backend. "
+                f"{river_failure}; {multiflow_failure}. Please install or "
+                "reinstall "
+                "a compatible 'river' package (preferred), or install "
+                "scikit-multiflow. A NumPy binary-incompatibility message "
+                "means the compiled backend and NumPy must be reinstalled "
+                "for the same Python environment."
+            ) from multiflow_error
+
+    @staticmethod
+    def _backend_failure(name: str, error: Exception) -> str:
+        return f"{name} failed with {type(error).__name__}: {error}"
 
     @property
     def backend(self) -> str:

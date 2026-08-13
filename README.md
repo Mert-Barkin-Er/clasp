@@ -13,6 +13,32 @@ The active `TwoStageMLDynED` design has no feature micro-clusters. Cluster
 activation is learned directly by online logistic models rather than nearest
 micro-cluster matching.
 
+## Installation and ADWIN check
+
+River's ADWIN implementation includes a compiled extension. NumPy and River
+must therefore be installed for the same Python interpreter and platform. Run
+this quick check before starting a long multi-dataset experiment:
+
+```text
+python -c "import numpy, river; from river.drift import ADWIN; d=ADWIN(); d.update(0.0); print(numpy.__version__, river.__version__, d.width)"
+```
+
+An error such as `numpy.dtype size changed` means that River was compiled for a
+different NumPy binary interface. The most reliable repair is a clean
+environment whose packages are resolved together, for example:
+
+```text
+conda create -n mldyned-adwin -c conda-forge python=3.11 numpy pandas scipy scikit-learn networkx tqdm river
+conda activate mldyned-adwin
+```
+
+The checked-in `environment.yaml` is a legacy Linux/Python 3.8 export and
+should not be used as a cross-platform lock file on macOS. At startup ML-DynED
+prefers River, but now also tries the legacy scikit-multiflow backend if River
+is installed but cannot initialize. If neither backend works, the error lists
+both causes. `--disable-adwin` can temporarily bypass detection while repairing
+the environment, but it also disables ADWIN-driven retraining.
+
 ## Adaptive label-partition model
 
 ```python

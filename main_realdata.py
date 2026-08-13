@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
+from dyned_adwin import ADWINDetector
 from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
@@ -21,6 +22,15 @@ PARALLEL_DATASET_WORKERS = max(1, min(
 ))
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
+_ADWIN_PREFLIGHT_ERRORS = (
+    ImportError,
+    AttributeError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+    SystemError,
+)
 
 
 def safe_divide(numer, denom):
@@ -107,6 +117,25 @@ def experiment_variant(config):
         activation_mode,
         stage2_mode,
     )
+
+
+def preflight_adwin(config):
+    """Validate the optional compiled ADWIN backend before dataset loops."""
+    if not config.enable_adwin:
+        return None
+    detector = ADWINDetector(
+        delta=config.adwin_delta,
+        clock=config.adwin_clock,
+    )
+    try:
+        detector.update(0.0)
+        _ = detector.width
+    except _ADWIN_PREFLIGHT_ERRORS as error:
+        raise RuntimeError(
+            "%s ADWIN backend failed its first observation: %s: %s"
+            % (detector.backend, type(error).__name__, error)
+        ) from error
+    return detector.backend
 
 
 def run_experiment_realdata(
@@ -438,6 +467,18 @@ def main(argv=None):
         adwin_deterioration_only=not args.adwin_two_sided,
         random_state=42,
     )
+    try:
+        adwin_backend = preflight_adwin(config)
+    except _ADWIN_PREFLIGHT_ERRORS as error:
+        print("\nADWIN initialization failed before dataset evaluation:")
+        print("   %s" % error)
+        print(
+            "   Repair the Python environment, or rerun with "
+            "--disable-adwin as a temporary bypass."
+        )
+        return
+    if adwin_backend is not None:
+        print("\nADWIN backend: %s" % adwin_backend)
     print("\nVariant: %s" % experiment_variant(config))
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')

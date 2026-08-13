@@ -3,6 +3,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from dyned_hierarchy import TwoStageConfig
 from dyned_experiment_diagnostics import compact_model_diagnostics
@@ -15,12 +16,69 @@ from generate_comparison import (
 from main import load_synthetic_arff, run_experiment
 from main_realdata import (
     experiment_variant,
+    main as run_realdata_main,
     parse_args,
+    preflight_adwin,
     run_experiment_realdata,
 )
 
 
 class RealDataRunnerRegressionTests(unittest.TestCase):
+    def test_adwin_preflight_can_be_disabled_without_loading_a_backend(self):
+        with mock.patch("main_realdata.ADWINDetector") as detector_type:
+            self.assertIsNone(
+                preflight_adwin(TwoStageConfig(enable_adwin=False))
+            )
+        detector_type.assert_not_called()
+
+    def test_adwin_preflight_reports_the_selected_backend(self):
+        config = TwoStageConfig(adwin_delta=0.01, adwin_clock=7)
+        with mock.patch("main_realdata.ADWINDetector") as detector_type:
+            detector_type.return_value.backend = "fallback-backend"
+            detector_type.return_value.width = 1.0
+            backend = preflight_adwin(config)
+
+        self.assertEqual(backend, "fallback-backend")
+        detector_type.assert_called_once_with(delta=0.01, clock=7)
+        detector_type.return_value.update.assert_called_once_with(0.0)
+
+    def test_adwin_preflight_exercises_the_first_native_update(self):
+        config = TwoStageConfig()
+        with mock.patch("main_realdata.ADWINDetector") as detector_type:
+            detector_type.return_value.backend = "broken-native"
+            detector_type.return_value.update.side_effect = ValueError(
+                "numpy.dtype size changed"
+            )
+            with self.assertRaisesRegex(
+                RuntimeError, "broken-native.*numpy.dtype size changed"
+            ):
+                preflight_adwin(config)
+
+    def test_main_stops_before_dataset_work_when_adwin_preflight_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("toy-a.arff", "toy-b.arff"):
+                dataset_path = os.path.join(directory, name)
+                with open(dataset_path, "w", encoding="utf-8") as handle:
+                    handle.write("@relation toy\n")
+            output = io.StringIO()
+            with mock.patch(
+                "main_realdata.preflight_adwin",
+                side_effect=RuntimeError("native probe failed"),
+            ) as preflight:
+                with mock.patch(
+                    "main_realdata.run_experiment_realdata"
+                ) as run_dataset:
+                    with contextlib.redirect_stdout(output):
+                        run_realdata_main([
+                            "--datasets-path", directory,
+                            "--workers", "1",
+                        ])
+
+        run_dataset.assert_not_called()
+        preflight.assert_called_once()
+        self.assertIn("ADWIN initialization failed", output.getvalue())
+        self.assertIn("native probe failed", output.getvalue())
+
     def test_default_dataset_path_is_anchored_to_the_project(self):
         datasets_path = parse_args([]).datasets_path
         self.assertTrue(os.path.isabs(datasets_path))
