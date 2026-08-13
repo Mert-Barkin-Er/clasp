@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -22,49 +22,6 @@ import numpy as np
 
 
 PartitionSnapshot = Tuple[Tuple[int, Tuple[int, ...]], ...]
-
-
-@dataclass(frozen=True)
-class TriggerSnapshot:
-    """Read-only state of one weighted Hoeffding trigger."""
-
-    mean: Optional[float]
-    effective_sample_size: float
-    bound: float
-    baseline: Optional[float]
-    baseline_bound: Optional[float]
-    armed: bool
-    significant_drop: bool
-
-
-@dataclass(frozen=True)
-class ClusterMatch:
-    """Maximum-overlap match used to carry cluster-level state forward."""
-
-    old_cluster_id: int
-    new_cluster_id: int
-    overlap_labels: Tuple[int, ...]
-    old_size: int
-    new_size: int
-
-    @property
-    def overlap_size(self) -> int:
-        return len(self.overlap_labels)
-
-
-@dataclass(frozen=True)
-class LabelMigration:
-    """How one label's cluster context changed across a repartition."""
-
-    label: int
-    old_cluster_id: int
-    new_cluster_id: int
-    old_cluster_labels: Tuple[int, ...]
-    new_cluster_labels: Tuple[int, ...]
-
-    @property
-    def cluster_id_changed(self) -> bool:
-        return self.old_cluster_id != self.new_cluster_id
 
 
 @dataclass(frozen=True)
@@ -83,13 +40,9 @@ class PartitionChangeEvent:
     new_partition: PartitionSnapshot
     moved_labels: Tuple[int, ...]
     conditioning_changed_labels: Tuple[int, ...]
-    migrations: Tuple[LabelMigration, ...]
-    cluster_matches: Tuple[ClusterMatch, ...]
     preserved_cluster_ids: Tuple[int, ...]
     state_carried_cluster_ids: Tuple[int, ...]
     affected_cluster_ids: Tuple[int, ...]
-    trigger_cluster_id: Optional[int]
-    trigger: Optional[TriggerSnapshot]
     clustering_backend: str
 
     @property
@@ -138,16 +91,6 @@ class WeightedHoeffdingMean:
         confidence: float,
         min_effective_samples: float,
     ) -> None:
-        if not all(math.isfinite(float(value)) for value in (
-            decay_rate, confidence, min_effective_samples
-        )):
-            raise ValueError("Trigger parameters must be finite.")
-        if decay_rate < 0.0:
-            raise ValueError("decay_rate must be non-negative.")
-        if not 0.0 < confidence < 1.0:
-            raise ValueError("confidence must lie strictly between 0 and 1.")
-        if min_effective_samples <= 0.0:
-            raise ValueError("min_effective_samples must be positive.")
         self.decay_rate = float(decay_rate)
         self.confidence = float(confidence)
         self.min_effective_samples = float(min_effective_samples)
@@ -158,7 +101,6 @@ class WeightedHoeffdingMean:
         self.weight_sum = 0.0
         self.squared_weight_sum = 0.0
         self.last_contribution: Optional[int] = None
-        self.contributing_updates = 0
         self.baseline: Optional[float] = None
         self.baseline_bound: Optional[float] = None
         self.armed = False
@@ -172,15 +114,9 @@ class WeightedHoeffdingMean:
     def update(self, value: float, sample_index: int) -> None:
         value = float(value)
         sample_index = int(sample_index)
-        if not math.isfinite(value) or value < 0.0 or value > 1.0:
-            raise ValueError("Hoeffding observations must be finite and in [0, 1].")
         self.observe_time(sample_index)
         if self.last_contribution is not None:
             gap = sample_index - self.last_contribution
-            if gap <= 0:
-                raise ValueError(
-                    "sample_index must increase between contributions to a trigger."
-                )
             factor = 2.0 ** (-self.decay_rate * gap)
             self.value_sum *= factor
             self.weight_sum *= factor
@@ -189,7 +125,6 @@ class WeightedHoeffdingMean:
         self.weight_sum += 1.0
         self.squared_weight_sum += 1.0
         self.last_contribution = sample_index
-        self.contributing_updates += 1
 
         if not self.armed and self.effective_sample_size >= self.min_effective_samples:
             self.baseline = self.mean
@@ -227,34 +162,13 @@ class WeightedHoeffdingMean:
             return False
         return self.baseline - current > self.baseline_bound + self.bound
 
-    def snapshot(self) -> TriggerSnapshot:
-        return TriggerSnapshot(
-            mean=self.mean,
-            effective_sample_size=self.effective_sample_size,
-            bound=self.bound,
-            baseline=self.baseline,
-            baseline_bound=self.baseline_bound,
-            armed=self.armed,
-            significant_drop=self.significant_drop,
-        )
-
     def diagnostic(self, sample_index: Optional[int]) -> Dict[str, object]:
         elapsed: Optional[int] = None
         if sample_index is not None and self.disarmed_since is not None:
             elapsed = max(0, int(sample_index) - self.disarmed_since)
         return {
             "armed": self.armed,
-            "mean": self.mean,
-            "effective_sample_size": self.effective_sample_size,
-            "bound": self.bound,
-            "baseline": self.baseline,
-            "baseline_bound": self.baseline_bound,
-            "significant_drop": self.significant_drop,
-            "contributing_updates": self.contributing_updates,
-            "last_contribution": self.last_contribution,
-            "disarmed_since": self.disarmed_since,
             "disarmed_samples": elapsed,
-            "required_effective_samples": self.min_effective_samples,
         }
 
 
@@ -264,13 +178,7 @@ class LazyDecayedCooccurrence:
     _RENORMALIZE_AT = 1e-100
 
     def __init__(self, n_labels: int, decay_rate: float) -> None:
-        numeric_n_labels = float(n_labels)
-        if (not math.isfinite(numeric_n_labels) or
-                not numeric_n_labels.is_integer() or numeric_n_labels < 1):
-            raise ValueError("n_labels must be positive.")
-        n_labels = int(numeric_n_labels)
-        if not math.isfinite(float(decay_rate)) or decay_rate < 0.0:
-            raise ValueError("decay_rate must be non-negative.")
+        n_labels = int(n_labels)
         self.n_labels = int(n_labels)
         self.decay_rate = float(decay_rate)
         self._pair_mass = np.zeros((n_labels, n_labels), dtype=np.float64)
@@ -294,8 +202,6 @@ class LazyDecayedCooccurrence:
     def update(self, labels: Iterable[int], sample_index: int) -> None:
         self._advance(sample_index)
         ordered = sorted(set(int(label) for label in labels))
-        if ordered and (ordered[0] < 0 or ordered[-1] >= self.n_labels):
-            raise ValueError("label index is outside [0, n_labels).")
         if not ordered:
             return
         increment = 1.0 / self._scale
@@ -304,10 +210,6 @@ class LazyDecayedCooccurrence:
             for right in ordered[offset + 1 :]:
                 self._pair_mass[left, right] += increment
                 self._pair_mass[right, left] += increment
-
-    @property
-    def pair_mass(self) -> np.ndarray:
-        return self._pair_mass.copy() * self._scale
 
     @property
     def marginal_mass(self) -> np.ndarray:
@@ -336,8 +238,6 @@ def _linear_sum_assignment(cost: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Pure NumPy/Python Hungarian assignment for a rectangular cost matrix."""
 
     matrix = np.asarray(cost, dtype=np.float64)
-    if matrix.ndim != 2:
-        raise ValueError("cost must be a 2D matrix.")
     rows, columns = matrix.shape
     if rows == 0 or columns == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
@@ -410,8 +310,6 @@ def _linear_sum_assignment(cost: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 def _maximum_overlap_pairs(overlap: np.ndarray) -> List[Tuple[int, int]]:
     overlap = np.asarray(overlap, dtype=np.int64)
-    if overlap.ndim != 2:
-        raise ValueError("overlap must be a 2D matrix.")
     if overlap.size == 0:
         return []
     rows, columns = _linear_sum_assignment(-overlap.astype(np.float64))
@@ -560,11 +458,7 @@ class LabelClusterManager:
         config: Optional[LabelClusterConfig] = None,
         initial_partition: Optional[Iterable[Iterable[int]]] = None,
     ) -> None:
-        numeric_n_labels = float(n_labels)
-        if (not math.isfinite(numeric_n_labels) or
-                not numeric_n_labels.is_integer() or numeric_n_labels < 1):
-            raise ValueError("n_labels must be positive.")
-        self.n_labels = int(numeric_n_labels)
+        self.n_labels = int(n_labels)
         self.config = config if config is not None else LabelClusterConfig()
         self.cooccurrence = LazyDecayedCooccurrence(
             n_labels=self.n_labels, decay_rate=self.config.decay_rate
@@ -580,13 +474,10 @@ class LabelClusterManager:
         )
         self._trigger_watch_start: Optional[int] = None
         self._first_watched_trigger_fire: Optional[Dict[str, object]] = None
-        self._recluster_attempt_counts: Dict[str, int] = {}
         self._noop_recluster_counts: Dict[str, int] = {}
         self._last_sample_index: Optional[int] = None
         self._first_sample_index: Optional[int] = None
         self._last_full_recluster: Optional[int] = None
-        self._last_change: Optional[PartitionChangeEvent] = None
-        self._last_clustering_backend = "not_run"
         self._next_cluster_id = 0
 
         if initial_partition is None:
@@ -635,75 +526,16 @@ class LabelClusterManager:
     def partition(self) -> Tuple[Tuple[int, ...], ...]:
         return tuple(labels for _, labels in self._partition_snapshot(self._clusters))
 
-    @property
-    def clusters(self) -> Dict[int, Tuple[int, ...]]:
-        return dict(self._clusters)
-
-    @property
-    def cluster_ids(self) -> Tuple[int, ...]:
-        """Stable cluster IDs in the same order as :attr:`partition`."""
-
-        return tuple(cluster_id for cluster_id, _ in self._partition_snapshot(self._clusters))
-
-    @property
-    def label_to_cluster(self) -> np.ndarray:
-        """Map label index to stable (possibly non-contiguous) cluster ID."""
-
-        return self._label_to_cluster.copy()
-
-    @property
-    def label_map(self) -> Dict[int, int]:
-        return {
-            label: int(cluster_id)
-            for label, cluster_id in enumerate(self._label_to_cluster)
-        }
-
-    @property
-    def label_to_partition_index(self) -> np.ndarray:
-        """Map labels to contiguous positions in :attr:`partition`.
-
-        Contiguous vectors should use this mapping; stable IDs are intended for
-        state migration and can contain gaps after merges.
-        """
-
-        position = {
-            cluster_id: index for index, cluster_id in enumerate(self.cluster_ids)
-        }
-        return np.asarray(
-            [position[int(cluster_id)] for cluster_id in self._label_to_cluster],
-            dtype=np.int64,
-        )
-
-    @property
-    def affinities(self) -> np.ndarray:
-        return self.cooccurrence.affinities
-
     def watch_trigger_fires_from(self, sample_index: int) -> None:
         """Persist the first trigger fire at/after a known drift index."""
-        numeric = float(sample_index)
-        if (not math.isfinite(numeric) or not numeric.is_integer() or
-                numeric < 1):
-            raise ValueError("sample_index must be a positive integer.")
-        sample_index = int(numeric)
-        if (self._last_sample_index is not None and
-                sample_index <= self._last_sample_index):
-            raise ValueError(
-                "trigger watches must be registered before their start index."
-            )
-        self._trigger_watch_start = sample_index
+        self._trigger_watch_start = int(sample_index)
         self._first_watched_trigger_fire = None
 
     @property
     def diagnostics(self) -> Dict[str, object]:
         sample_index = self._last_sample_index
         return {
-            "sample_index": sample_index,
             "warmup": self._warmup,
-            "partition": self._partition_snapshot(self._clusters),
-            "label_map": self.label_map,
-            "label_to_partition_index": tuple(
-                int(value) for value in self.label_to_partition_index
-            ),
             "global_trigger": self._global.diagnostic(sample_index),
             "cohesion_triggers": {
                 cluster_id: trigger.diagnostic(sample_index)
@@ -723,21 +555,10 @@ class LabelClusterManager:
                     else dict(self._first_watched_trigger_fire)
                 ),
             },
-            "recluster_attempt_counts": dict(self._recluster_attempt_counts),
             "noop_recluster_counts": dict(self._noop_recluster_counts),
             "warning_messages": tuple(self._warning_messages),
             "nursery_labels": tuple(sorted(self._nursery_labels)),
             "nursery_ready_labels": tuple(sorted(self._nursery_ready)),
-            "nursery_min_label_mass": self._nursery_min_mass,
-            "last_clustering_backend": self._last_clustering_backend,
-            "last_full_recluster": self._last_full_recluster,
-            "last_change_reason": (
-                None if self._last_change is None else self._last_change.reason
-            ),
-            "decayed_pair_mass": float(
-                np.triu(self.cooccurrence.pair_mass, 1).sum()
-            ),
-            "decayed_label_mass": float(self.cooccurrence.marginal_mass.sum()),
         }
 
     def update(
@@ -751,13 +572,6 @@ class LabelClusterManager:
         """
 
         sample_index = int(sample_index)
-        if sample_index < 0:
-            raise ValueError("sample_index must be non-negative.")
-        if (
-            self._last_sample_index is not None
-            and sample_index <= self._last_sample_index
-        ):
-            raise ValueError("sample_index must strictly increase.")
         if self._first_sample_index is None:
             self._first_sample_index = sample_index
         labels = self._normalize_labels(y)
@@ -785,10 +599,9 @@ class LabelClusterManager:
             )
 
         if not self._warmup:
-            active_counts: Dict[int, int] = {}
-            for label in labels:
-                cluster_id = int(self._label_to_cluster[label])
-                active_counts[cluster_id] = active_counts.get(cluster_id, 0) + 1
+            active_counts = Counter(
+                int(self._label_to_cluster[label]) for label in labels
+            )
             for cluster_id, count in active_counts.items():
                 trigger = self._cohesion.get(cluster_id)
                 if trigger is not None:
@@ -800,12 +613,10 @@ class LabelClusterManager:
                 self._global.effective_sample_size
                 >= self.config.global_min_effective_samples
             ):
-                trigger_snapshot = self._global.snapshot()
                 self._warmup = False
                 event = self._full_recluster(
                     sample_index=sample_index,
                     reason="warmup_complete",
-                    trigger=trigger_snapshot,
                     reset_on_no_change=True,
                 )
                 # A no-op first clustering still starts a fresh normal-mode
@@ -813,21 +624,7 @@ class LabelClusterManager:
                 if event is None:
                     self._reset_all_cohesion(sample_index)
             elif self._forced_recluster_due(sample_index):
-                self._warmup = False
-                self._increment_count(
-                    self._trigger_fire_counts, "forced_interval"
-                )
-                event = self._full_recluster(
-                    sample_index=sample_index,
-                    reason="warmup_forced_interval",
-                    trigger=None,
-                    reset_on_no_change=False,
-                )
-                self._record_trigger_fire(
-                    sample_index, "forced_interval", event is not None
-                )
-                if event is None:
-                    self._reset_all_cohesion(sample_index)
+                event = self._run_forced_recluster(sample_index, warmup=True)
         elif not self.config.freeze_after_warmup:
             # Split checks deliberately precede the global merge check.
             if self.config.enable_cohesion_trigger:
@@ -837,15 +634,12 @@ class LabelClusterManager:
                         self._increment_count(
                             self._trigger_fire_counts, "cohesion"
                         )
-                        snapshot = trigger.snapshot()
                         event = self._local_split(
                             cluster_id=cluster_id,
                             sample_index=sample_index,
-                            trigger=snapshot,
                         )
                         self._record_trigger_fire(
-                            sample_index, "cohesion", event is not None,
-                            cluster_id
+                            sample_index, "cohesion", event is not None
                         )
                         if event is not None:
                             break
@@ -860,38 +654,24 @@ class LabelClusterManager:
                 event = self._full_recluster(
                     sample_index=sample_index,
                     reason="global_fitness_drop",
-                    trigger=self._global.snapshot(),
                     reset_on_no_change=True,
                 )
                 self._record_trigger_fire(
                     sample_index, "global_fitness", event is not None
                 )
             if event is None and self._forced_recluster_due(sample_index):
-                self._increment_count(
-                    self._trigger_fire_counts, "forced_interval"
-                )
-                event = self._full_recluster(
-                    sample_index=sample_index,
-                    reason="forced_interval",
-                    trigger=None,
-                    reset_on_no_change=False,
-                )
-                self._record_trigger_fire(
-                    sample_index, "forced_interval", event is not None
-                )
+                event = self._run_forced_recluster(sample_index, warmup=False)
 
         self._emit_starvation_warnings(sample_index)
         return event
 
     def _record_trigger_fire(
         self, sample_index: int, reason: str, changed: bool,
-        cluster_id: Optional[int] = None,
     ) -> None:
         record = {
             "sample_index": int(sample_index),
             "reason": str(reason),
             "changed": bool(changed),
-            "cluster_id": None if cluster_id is None else int(cluster_id),
         }
         self._trigger_fire_history.append(record)
         if (
@@ -901,78 +681,52 @@ class LabelClusterManager:
         ):
             self._first_watched_trigger_fire = dict(record)
 
+    def _run_forced_recluster(
+        self, sample_index: int, warmup: bool
+    ) -> Optional[PartitionChangeEvent]:
+        if warmup:
+            self._warmup = False
+        self._increment_count(self._trigger_fire_counts, "forced_interval")
+        event = self._full_recluster(
+            sample_index=sample_index,
+            reason="warmup_forced_interval" if warmup else "forced_interval",
+            reset_on_no_change=False,
+        )
+        self._record_trigger_fire(
+            sample_index, "forced_interval", event is not None
+        )
+        if warmup and event is None:
+            self._reset_all_cohesion(sample_index)
+        return event
+
     def force_recluster(
         self, sample_index: Optional[int] = None, reason: str = "manual"
     ) -> Optional[PartitionChangeEvent]:
         """Explicitly run a full clustering pass on current affinities."""
 
-        if self._last_sample_index is None:
-            raise ValueError("cannot re-cluster before the first update.")
         if sample_index is None:
             sample_index = self._last_sample_index
-        if int(sample_index) != self._last_sample_index:
-            raise ValueError("sample_index must equal the last completed update.")
         if self._warmup:
             reason = "warmup_forced"
             self._warmup = False
         return self._full_recluster(
             sample_index=int(sample_index),
             reason=reason,
-            trigger=None,
             reset_on_no_change=False,
         )
 
     def _normalize_labels(self, y: Iterable[int]) -> Set[int]:
-        if isinstance(y, (str, bytes)):
-            raise TypeError("y must be label indices or a binary indicator vector.")
         if isinstance(y, (set, frozenset)):
-            labels = set()
-            for raw_value in y:
-                try:
-                    numeric_value = float(raw_value)
-                except (TypeError, ValueError):
-                    raise ValueError("label indices must be finite integers.")
-                if (not np.isfinite(numeric_value) or
-                        not numeric_value.is_integer()):
-                    raise ValueError("label indices must be finite integers.")
-                labels.add(int(numeric_value))
-        else:
-            array = np.asarray(list(y) if not isinstance(y, np.ndarray) else y)
-            if array.ndim != 1:
-                raise ValueError("y must be one-dimensional.")
-            is_indicator = False
-            if len(array) == self.n_labels:
-                try:
-                    numeric = array.astype(np.float64)
-                except (TypeError, ValueError):
-                    numeric = None
-                is_indicator = (
-                    numeric is not None
-                    and np.all(np.isfinite(numeric))
-                    and np.all((numeric == 0.0) | (numeric == 1.0))
-                )
-            if is_indicator:
-                labels = set(int(value) for value in np.flatnonzero(numeric))
-            else:
-                labels = set()
-                for raw_value in array.tolist():
-                    try:
-                        numeric_value = float(raw_value)
-                    except (TypeError, ValueError):
-                        raise ValueError("label indices must be finite integers.")
-                    if (not np.isfinite(numeric_value) or
-                            not numeric_value.is_integer()):
-                        raise ValueError("label indices must be finite integers.")
-                    labels.add(int(numeric_value))
-        if any(label < 0 or label >= self.n_labels for label in labels):
-            raise ValueError("label index is outside [0, n_labels).")
-        return labels
+            return {int(value) for value in y}
+        array = np.asarray(y if isinstance(y, np.ndarray) else list(y))
+        if len(array) == self.n_labels and np.all(
+            (array == 0) | (array == 1)
+        ):
+            return {int(value) for value in np.flatnonzero(array)}
+        return {int(value) for value in array}
 
     def _partition_fitness(self, labels: Set[int]) -> float:
-        counts: Dict[int, int] = {}
-        for label in labels:
-            cluster_id = int(self._label_to_cluster[label])
-            counts[cluster_id] = counts.get(cluster_id, 0) + 1
+        counts = Counter(int(self._label_to_cluster[label]) for label in labels)
         within_pairs = sum(count * (count - 1) // 2 for count in counts.values())
         total_pairs = len(labels) * (len(labels) - 1) // 2
         return float(within_pairs) / float(total_pairs)
@@ -990,14 +744,11 @@ class LabelClusterManager:
         self,
         sample_index: int,
         reason: str,
-        trigger: Optional[TriggerSnapshot],
         reset_on_no_change: bool,
     ) -> Optional[PartitionChangeEvent]:
-        self._increment_count(self._recluster_attempt_counts, reason)
         parts, backend = self._cluster_members(tuple(range(self.n_labels)))
         self._nursery_labels.difference_update(self._nursery_ready)
         self._nursery_ready.clear()
-        self._last_clustering_backend = backend
         self._last_full_recluster = sample_index
         if self._same_unidentified_partition(parts):
             self._increment_count(self._noop_recluster_counts, reason)
@@ -1008,8 +759,6 @@ class LabelClusterManager:
             new_parts=parts,
             sample_index=sample_index,
             reason=reason,
-            trigger_cluster_id=None,
-            trigger=trigger,
             backend=backend,
         )
 
@@ -1017,11 +766,7 @@ class LabelClusterManager:
         self,
         cluster_id: int,
         sample_index: int,
-        trigger: TriggerSnapshot,
     ) -> Optional[PartitionChangeEvent]:
-        self._increment_count(
-            self._recluster_attempt_counts, "cohesion_split"
-        )
         members = self._clusters[cluster_id]
         parts, backend = self._cluster_members(members)
         released = self._nursery_ready.intersection(members)
@@ -1029,10 +774,9 @@ class LabelClusterManager:
         self._nursery_ready.difference_update(released)
         if len(parts) < 2 and self.config.local_split_fallback and len(members) >= 2:
             parts = _balanced_kmeans_parts(
-                self.affinities, members, n_parts=2
+                self.cooccurrence.affinities, members, n_parts=2
             )
             backend = backend + "+balanced_2means"
-        self._last_clustering_backend = backend
         if len(parts) < 2:
             self._increment_count(
                 self._noop_recluster_counts, "cohesion_split"
@@ -1049,8 +793,6 @@ class LabelClusterManager:
             new_parts=all_parts,
             sample_index=sample_index,
             reason="cohesion_split",
-            trigger_cluster_id=cluster_id,
-            trigger=trigger,
             backend=backend,
         )
 
@@ -1060,7 +802,7 @@ class LabelClusterManager:
         members = tuple(sorted(int(label) for label in members))
         if len(members) <= 1:
             return [members], "singleton"
-        affinity = self.affinities
+        affinity = self.cooccurrence.affinities
         submatrix = affinity[np.ix_(members, members)].copy()
         forced_nursery = self._nursery_labels - self._nursery_ready
         for local_index, label in enumerate(members):
@@ -1158,8 +900,6 @@ class LabelClusterManager:
         new_parts: Iterable[Iterable[int]],
         sample_index: int,
         reason: str,
-        trigger_cluster_id: Optional[int],
-        trigger: Optional[TriggerSnapshot],
         backend: str,
     ) -> PartitionChangeEvent:
         normalized = self._normalize_parts(new_parts)
@@ -1187,24 +927,8 @@ class LabelClusterManager:
             new_clusters[cluster_id] = part
             id_for_new_index[new_index] = cluster_id
 
-        matches: List[ClusterMatch] = []
-        for old_index, new_index in assigned_pairs:
-            old_id = old_ids[old_index]
-            new_id = id_for_new_index[new_index]
-            matches.append(
-                ClusterMatch(
-                    old_cluster_id=old_id,
-                    new_cluster_id=new_id,
-                    overlap_labels=tuple(sorted(old_sets[old_index] & new_sets[new_index])),
-                    old_size=len(old_sets[old_index]),
-                    new_size=len(new_sets[new_index]),
-                )
-            )
-        matches.sort(key=lambda match: (match.old_cluster_id, match.new_cluster_id))
-
         new_label_map = self._build_label_map(new_clusters)
         old_label_map = self._label_to_cluster.copy()
-        migrations: List[LabelMigration] = []
         moved: List[int] = []
         conditioning_changed: List[int] = []
         for label in range(self.n_labels):
@@ -1214,15 +938,6 @@ class LabelClusterManager:
             new_context = new_clusters[new_id]
             if old_context != new_context:
                 conditioning_changed.append(label)
-                migrations.append(
-                    LabelMigration(
-                        label=label,
-                        old_cluster_id=old_id,
-                        new_cluster_id=new_id,
-                        old_cluster_labels=old_context,
-                        new_cluster_labels=new_context,
-                    )
-                )
             if old_id != new_id:
                 moved.append(label)
 
@@ -1240,15 +955,16 @@ class LabelClusterManager:
         )
         carried = set(preserved)
         if reason not in {"warmup_complete", "cohesion_split"}:
-            for match in matches:
+            for old_index, new_index in assigned_pairs:
                 # The matched successor retains at least half of the old
                 # cluster, so its cohesion evidence remains representative of
                 # the stable majority and can continue without a cold reset.
+                overlap_size = int(overlap[old_index, new_index])
                 if (
-                    2 * match.overlap_size > match.old_size
-                    and 2 * match.overlap_size > match.new_size
+                    2 * overlap_size > len(old_sets[old_index])
+                    and 2 * overlap_size > len(new_sets[new_index])
                 ):
-                    carried.add(match.new_cluster_id)
+                    carried.add(id_for_new_index[new_index])
         carried = tuple(sorted(carried))
         old_cohesion = self._cohesion
         self._clusters = new_clusters
@@ -1274,57 +990,27 @@ class LabelClusterManager:
             new_partition=self._partition_snapshot(new_clusters),
             moved_labels=tuple(moved),
             conditioning_changed_labels=tuple(conditioning_changed),
-            migrations=tuple(migrations),
-            cluster_matches=tuple(matches),
             preserved_cluster_ids=preserved,
             state_carried_cluster_ids=carried,
             affected_cluster_ids=affected,
-            trigger_cluster_id=trigger_cluster_id,
-            trigger=trigger,
             clustering_backend=backend,
         )
         self._event_counts[reason] = self._event_counts.get(reason, 0) + 1
-        self._last_change = event
         return event
 
     def _normalize_parts(
         self, parts: Iterable[Iterable[int]]
     ) -> List[Tuple[int, ...]]:
-        normalized = []
-        for part in parts:
-            labels = []
-            for raw_label in part:
-                try:
-                    numeric_label = float(raw_label)
-                except (TypeError, ValueError):
-                    raise ValueError("Partition labels must be finite integers.")
-                if (not math.isfinite(numeric_label) or
-                        not numeric_label.is_integer()):
-                    raise ValueError("Partition labels must be finite integers.")
-                labels.append(int(numeric_label))
-            if len(labels) != len(set(labels)):
-                raise ValueError("A cluster cannot contain duplicate labels.")
-            normalized.append(tuple(sorted(labels)))
-        if not normalized or any(len(part) == 0 for part in normalized):
-            raise ValueError("A partition must contain non-empty clusters.")
-        flattened = [label for part in normalized for label in part]
-        if len(flattened) != self.n_labels or set(flattened) != set(
-            range(self.n_labels)
-        ):
-            raise ValueError(
-                "A partition must cover every label exactly once."
-            )
-        if len(flattened) != len(set(flattened)):
-            raise ValueError("A label cannot appear in more than one cluster.")
+        normalized = [tuple(sorted(map(int, part))) for part in parts]
         normalized.sort(key=lambda part: (part[0], len(part), part))
         return normalized
 
     def _same_unidentified_partition(
         self, parts: Iterable[Iterable[int]]
     ) -> bool:
-        candidate = {frozenset(part) for part in parts}
-        current = {frozenset(part) for part in self._clusters.values()}
-        return candidate == current
+        return {frozenset(part) for part in parts} == {
+            frozenset(part) for part in self._clusters.values()
+        }
 
     def _build_label_map(
         self, clusters: Mapping[int, Tuple[int, ...]]
@@ -1332,8 +1018,6 @@ class LabelClusterManager:
         mapping = np.full(self.n_labels, -1, dtype=np.int64)
         for cluster_id, labels in clusters.items():
             mapping[np.asarray(labels, dtype=np.int64)] = int(cluster_id)
-        if np.any(mapping < 0):
-            raise ValueError("Partition does not cover every label.")
         return mapping
 
     @staticmethod
@@ -1416,15 +1100,3 @@ class LabelClusterManager:
             ).format(name, floor, maximum)
             warnings.warn(message, RuntimeWarning, stacklevel=3)
             self._warning_messages.append(message)
-
-
-__all__ = [
-    "ClusterMatch",
-    "LabelClusterConfig",
-    "LabelClusterManager",
-    "LabelMigration",
-    "LazyDecayedCooccurrence",
-    "PartitionChangeEvent",
-    "TriggerSnapshot",
-    "WeightedHoeffdingMean",
-]

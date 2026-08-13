@@ -1,10 +1,8 @@
 """Public facade for ML-DynED with logistic label-cluster activation."""
 from collections import deque
-from dataclasses import asdict, dataclass, replace
-import pickle
+from dataclasses import dataclass, replace
 
 import numpy as np
-from tqdm import tqdm
 
 from dyned_decision import AdaptiveTopH
 from dyned_label_clusters import LabelClusterConfig, LabelClusterManager
@@ -14,7 +12,6 @@ from dyned_two_stage import (
     OnlineBinaryRelevance,
     OnlineClusterActivation,
     TwoStageLabelClusterModel,
-    TwoStagePrediction,
 )
 
 
@@ -86,22 +83,6 @@ class PredictionTrace:
     decision_mode: str = "threshold"
     decision_h: object = None
 
-    def as_dict(self):
-        return {
-            "sample_index": int(self.sample_index),
-            "partition_version": int(self.partition_version),
-            "partition": tuple(tuple(cluster) for cluster in self.partition),
-            "activation_scores": self.stage1_scores.astype(float).tolist(),
-            "stage1_scores": self.stage1_scores.astype(float).tolist(),
-            "gated_clusters": tuple(self.gate.gated_clusters),
-            "label_probabilities": self.label_probabilities.astype(float).tolist(),
-            "combined_scores": self.combined_scores.astype(float).tolist(),
-            "prediction": self.prediction.astype(int).tolist(),
-            "decision_mode": self.decision_mode,
-            "decision_h": self.decision_h,
-        }
-
-
 def _json_safe(value):
     if isinstance(value, np.ndarray):
         return value.tolist()
@@ -127,8 +108,7 @@ class TwoStageMLDynED:
 
     ARCHITECTURE_VERSION = "no_feature_clusters_v2"
 
-    def __init__(self, n_labels, config=None, stage2_factory=None,
-                 stage2_drift_response=None, **overrides):
+    def __init__(self, n_labels, config=None, **overrides):
         try:
             numeric_n_labels = float(n_labels)
         except (TypeError, ValueError):
@@ -195,8 +175,6 @@ class TwoStageMLDynED:
             n_labels=self.n_labels,
             learning_rate=self.config.stage2_learning_rate,
             l2=self.config.stage2_l2,
-            model_factory=stage2_factory,
-            drift_response=stage2_drift_response,
             drift_learning_rate_boost=(
                 self.config.migration_learning_rate_boost
             ),
@@ -241,7 +219,6 @@ class TwoStageMLDynED:
 
         self.samples_seen = 0
         self.partition_version = 0
-        self._last_trace = None
         self._event_history = deque(maxlen=self.config.event_history_size)
         self._metric_samples = 0
         self._true_label_count = 0
@@ -255,17 +232,11 @@ class TwoStageMLDynED:
         self._activators_trained = 0
         self._labels_scored = 0
         self._labels_trained = 0
-        self._training_samples_counted = 0
-        self.serialization_callback_omitted = False
         self._seen_positive_labels = set()
 
     @property
     def partition(self):
         return self.partition_manager.partition
-
-    @property
-    def label_thresholds(self):
-        return self.threshold_optimizer.thresholds.astype(float).tolist()
 
     @property
     def partition_change_count(self):
@@ -343,36 +314,7 @@ class TwoStageMLDynED:
             decision_mode=self.config.decision_mode,
             decision_h=decision_h,
         )
-        self._last_trace = trace
         return trace
-
-    def _trace_for(self, x):
-        features = self._validate_features(x)
-        if self._trace_matches(self._last_trace, features):
-            return self._last_trace
-        return self.predict_detailed(features)
-
-    def predict_scores(self, x):
-        return self._trace_for(x).combined_scores.copy()
-
-    predict_proba = predict_scores
-
-    def predict_scores_batch(self, X):
-        rows = [self.model.predict_scores(x, self.partition) for x in X]
-        if not rows:
-            return np.zeros((0, self.n_labels), dtype=np.float64)
-        return np.vstack(rows)
-
-    def predict(self, x):
-        return self._trace_for(x).prediction.astype(int).tolist()
-
-    def _core_prediction(self, trace):
-        return TwoStagePrediction(
-            stage1_scores=trace.stage1_scores,
-            gate=trace.gate,
-            label_probabilities=trace.label_probabilities,
-            combined_scores=trace.combined_scores,
-        )
 
     def _record_prediction_diagnostics(self, trace, labels):
         threshold_values = (
@@ -386,7 +328,7 @@ class TwoStageMLDynED:
         details = self.model.error_diagnostics(
             labels,
             trace.partition,
-            self._core_prediction(trace),
+            trace,
             thresholds=threshold_values,
             prediction=emitted_prediction,
         )
@@ -415,18 +357,6 @@ class TwoStageMLDynED:
         return {
             "sample_index": int(event.sample_index),
             "reason": event.reason,
-            "old_partition": [list(part) for part in event.old_parts],
-            "new_partition": [list(part) for part in event.new_parts],
-            "moved_labels": list(event.moved_labels),
-            "conditioning_changed_labels": list(
-                event.conditioning_changed_labels
-            ),
-            "preserved_cluster_ids": list(event.preserved_cluster_ids),
-            "state_carried_cluster_ids": list(
-                event.state_carried_cluster_ids
-            ),
-            "affected_cluster_ids": list(event.affected_cluster_ids),
-            "clustering_backend": event.clustering_backend,
         }
 
     def _initialize_nursery_models(self):
@@ -454,19 +384,6 @@ class TwoStageMLDynED:
         self._event_history.append(summary)
         return summary
 
-    def force_recluster(self, reason="manual"):
-        """Run an explicit full repartition and migrate state if it changes."""
-        was_warmup = bool(self.partition_manager.diagnostics["warmup"])
-        event = self.partition_manager.force_recluster(
-            sample_index=self.samples_seen, reason=reason
-        )
-        if event is None:
-            if was_warmup:
-                self._initialize_nursery_models()
-            return None
-        self._last_trace = None
-        return self._handle_partition_event(event)
-
     def watch_trigger_fires_from(self, sample_index):
         """Record the first structural-trigger fire from a known drift point."""
         self.partition_manager.watch_trigger_fires_from(sample_index)
@@ -478,7 +395,7 @@ class TwoStageMLDynED:
         labels = self._validate_labels(y)
         trace = prediction_trace
         if not self._trace_matches(trace, features):
-            trace = self._trace_for(features)
+            trace = self.predict_detailed(features)
         if record_metrics:
             self._record_prediction_diagnostics(trace, labels)
 
@@ -487,7 +404,6 @@ class TwoStageMLDynED:
             training["activation_model_update_count"]
         )
         self._labels_trained += int(training["model_update_count"])
-        self._training_samples_counted += 1
         if self.config.decision_mode == "threshold":
             self.threshold_optimizer.observe(trace.combined_scores, labels)
         else:
@@ -513,46 +429,6 @@ class TwoStageMLDynED:
             self._initialize_nursery_models()
 
         self.samples_seen = trace.sample_index
-        self._last_trace = None
-        return self
-
-    partial_fit = learn_one
-
-    def fit(self, X, Y, show_progress=True):
-        if len(X) != len(Y):
-            raise ValueError("X and Y must have the same number of samples.")
-        iterator = zip(X, Y)
-        iterator = tqdm(
-            iterator,
-            total=len(X),
-            desc="   Training no-feature-clusters model",
-            disable=not show_progress,
-        )
-        for x, y in iterator:
-            trace = self.predict_detailed(x)
-            self.learn_one(
-                x,
-                y,
-                prediction_trace=trace,
-                record_metrics=False,
-            )
-        return self
-
-    def reset_evaluation_diagnostics(self):
-        """Reset metric/compute counters without changing learned state."""
-        self._metric_samples = 0
-        self._true_label_count = 0
-        self._true_cluster_count = 0
-        self._missed_labels = 0
-        self._activation_missed_labels = 0
-        self._br_missed_labels = 0
-        self._activation_missed_clusters = 0
-        self._false_positive_activated_clusters = 0
-        self._activators_scored = 0
-        self._activators_trained = 0
-        self._labels_scored = 0
-        self._labels_trained = 0
-        self._training_samples_counted = 0
         return self
 
     def diagnostics(self):
@@ -560,17 +436,12 @@ class TwoStageMLDynED:
         cluster_denominator = max(1, self._true_cluster_count)
         partition_diagnostics = self.partition_manager.diagnostics
         diagnostics = {
-            "samples_seen": int(self.samples_seen),
-            "feature_microclusters_enabled": False,
-            "partition_version": int(self.partition_version),
             "partition": [list(cluster) for cluster in self.partition],
             "partition_changes": int(self.partition_change_count),
             "structural_drifts": int(self.drift_count),
             "partition_manager": partition_diagnostics,
-            "model": self.model.diagnostics(),
             "thresholds": self.threshold_optimizer.diagnostics(),
             "decision": {
-                "mode": self.config.decision_mode,
                 "top_h": self.top_h_tracker.diagnostics(),
             },
             "error_decomposition": {
@@ -608,90 +479,9 @@ class TwoStageMLDynED:
                     self._metric_samples * self.n_labels
                 ),
                 "flat_training_equivalent": int(
-                    self._training_samples_counted * self.n_labels
+                    self.samples_seen * self.n_labels
                 ),
             },
             "partition_event_history": list(self._event_history),
-            "nursery": {
-                "labels": list(
-                    partition_diagnostics.get(
-                        "nursery_labels", ()
-                    )
-                ),
-                "ready_labels": list(
-                    partition_diagnostics.get(
-                        "nursery_ready_labels", ()
-                    )
-                ),
-                "seen_positive_labels": sorted(self._seen_positive_labels),
-            },
-            "serialization_callback_omitted": bool(
-                self.serialization_callback_omitted
-            ),
         }
         return _json_safe(diagnostics)
-
-    def dumps(self):
-        """Serialize all independently testable state blocks for continuation."""
-        try:
-            return pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL)
-        except (pickle.PicklingError, AttributeError, TypeError):
-            callback = self.model.stage2.drift_response
-            if callback is None:
-                raise
-            previous_note = self.serialization_callback_omitted
-            self.model.stage2.drift_response = None
-            self.serialization_callback_omitted = True
-            try:
-                return pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL)
-            finally:
-                self.model.stage2.drift_response = callback
-                self.serialization_callback_omitted = previous_note
-
-    @classmethod
-    def loads(cls, payload, stage2_drift_response=None):
-        """Restore a checkpoint created by :meth:`dumps`.
-
-        ``pickle`` can execute code while loading.  Only pass checkpoints from
-        a trusted source.  A runtime drift callback omitted during serialization
-        can be rebound explicitly with ``stage2_drift_response``.
-        """
-        model = pickle.loads(payload)
-        if not isinstance(model, cls):
-            raise TypeError("Serialized payload is not a TwoStageMLDynED model.")
-        if (getattr(model, "architecture_version", None) !=
-                cls.ARCHITECTURE_VERSION):
-            raise ValueError(
-                "Legacy feature-micro-cluster checkpoints and ungated "
-                "checkpoints are incompatible with this "
-                "no-feature-clusters architecture."
-            )
-        stage1 = getattr(model.model, "stage1", None)
-        activation = getattr(model.model, "activation", None)
-        if stage1 is not None and stage1 is not activation:
-            raise ValueError(
-                "Checkpoint contains feature-cluster state and is not a "
-                "no-feature-clusters checkpoint."
-            )
-        if not isinstance(
-                activation,
-                OnlineClusterActivation):
-            raise ValueError(
-                "Checkpoint has no online label-cluster activation state."
-            )
-        stage2 = model.model.stage2
-        if not getattr(stage2, "conditional_training", False):
-            raise ValueError(
-                "Checkpoint contains unconditional stage-2 learners and is "
-                "not a selective label-cluster checkpoint."
-            )
-        if stage2_drift_response is not None:
-            model.model.stage2.drift_response = stage2_drift_response
-            model.serialization_callback_omitted = False
-        return model
-
-    def config_dict(self):
-        return asdict(self.config)
-
-
-__all__ = ["PredictionTrace", "TwoStageConfig", "TwoStageMLDynED"]

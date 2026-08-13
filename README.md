@@ -28,9 +28,12 @@ for x, y in stream:
 print(model.diagnostics())
 ```
 
-`fit(X, Y)` is available for an initial stream warm-up. At prediction time,
-every cluster activator is evaluated and the activation rule selects a small
-set of plausible clusters. Only the binary-relevance classifiers inside those
+The runtime API is deliberately prequential: call `predict_detailed(x)` before
+revealing the labels, then pass that exact trace to
+`learn_one(x, y, prediction_trace=trace)`. This avoids scoring the row twice
+and ensures diagnostics describe the emitted prediction. Every cluster
+activator is evaluated and the activation rule selects a small set of
+plausible clusters. Only the binary-relevance classifiers inside those
 activated clusters are scored. At training time, all cluster activators learn
 the revealed meta-label vector, while binary classifiers are updated only for
 labels in true-active clusters.
@@ -77,22 +80,10 @@ The default configuration uses:
 - adaptive per-label threshold decisions.
 
 Diagnostics report the current label partition, trigger armed/disarmed state,
-partition changes, labels scored and trained, model migrations, and separate
-activation-versus-binary-relevance false-negative rates. They also report
-`feature_microclusters_enabled=False` to make the active architecture
-unambiguous.
-
-Checkpoints preserve the complete online state:
-
-```python
-payload = model.dumps()
-restored = TwoStageMLDynED.loads(payload)
-```
-
-`loads` uses Python pickle and must therefore receive only trusted payloads.
-Checkpoints created by the earlier feature-micro-cluster architecture are not
-loadable because that routing state cannot be migrated safely to the online
-logistic cluster activators.
+partition changes, labels scored and trained, and separate
+activation-versus-binary-relevance false-negative rates. The runtime surface
+is focused on streaming evaluation and does not include offline `fit` or model
+checkpoint helpers.
 
 ## Evaluation runners
 

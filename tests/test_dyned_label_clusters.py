@@ -58,12 +58,10 @@ class CooccurrenceTests(unittest.TestCase):
         tracker.update(set(), 1)
 
         np.testing.assert_allclose(tracker.marginal_mass, [0.5, 0.5])
-        self.assertAlmostEqual(tracker.pair_mass[0, 1], 0.5)
         self.assertAlmostEqual(tracker.affinities[0, 1], 1.0)
 
         tracker.update({0}, 2)
         np.testing.assert_allclose(tracker.marginal_mass, [1.25, 0.25])
-        self.assertAlmostEqual(tracker.pair_mass[0, 1], 0.25)
         self.assertAlmostEqual(
             tracker.affinities[0, 1], 0.25 / math.sqrt(1.25 * 0.25)
         )
@@ -106,7 +104,7 @@ class PartitionManagerTests(unittest.TestCase):
         values.update(overrides)
         return LabelClusterConfig(**values)
 
-    def test_warmup_reclusters_and_returns_migration_metadata(self):
+    def test_warmup_reclusters_and_returns_change_metadata(self):
         manager = LabelClusterManager(4, self.config())
         self.assertIsNone(manager.update({0, 1}, 0))
         event = manager.update({2, 3}, 1)
@@ -117,10 +115,6 @@ class PartitionManagerTests(unittest.TestCase):
         self.assertEqual(manager.partition, event.new_parts)
         self.assertEqual(event.moved_labels, (2, 3))
         self.assertEqual(event.conditioning_changed_labels, (0, 1, 2, 3))
-        self.assertEqual(len(event.cluster_matches), 1)
-        np.testing.assert_array_equal(
-            manager.label_to_partition_index, [0, 0, 1, 1]
-        )
         self.assertFalse(manager.diagnostics["warmup"])
         self.assertFalse(manager.diagnostics["global_trigger"]["armed"])
 
@@ -190,10 +184,12 @@ class PartitionManagerTests(unittest.TestCase):
 
         self.assertIsNotNone(event)
         self.assertEqual(event.reason, "cohesion_split")
-        self.assertEqual(event.trigger_cluster_id, 0)
         self.assertEqual(set(event.new_parts), {(0, 1), (2, 3)})
-        self.assertTrue(event.trigger.significant_drop)
         self.assertEqual(manager.diagnostics["trigger_fire_counts"]["cohesion"], 1)
+        self.assertEqual(
+            manager.diagnostics["trigger_fire_history"][-1]["reason"],
+            "cohesion",
+        )
 
     def test_global_fitness_drop_can_merge_clusters(self):
         manager = LabelClusterManager(
@@ -219,7 +215,6 @@ class PartitionManagerTests(unittest.TestCase):
 
         self.assertIsNotNone(event)
         self.assertEqual(event.reason, "global_fitness_drop")
-        self.assertTrue(event.trigger.significant_drop)
         self.assertNotEqual(set(event.old_parts), set(event.new_parts))
         self.assertEqual(
             manager.diagnostics["trigger_fire_counts"]["global_fitness"], 1
@@ -268,16 +263,12 @@ class PartitionManagerTests(unittest.TestCase):
         manager.update(np.array([1, 0, 1], dtype=np.int8), 0)
         manager.update({0, 2}, 1)
         np.testing.assert_allclose(manager.cooccurrence.marginal_mass, [2, 0, 2])
-        self.assertAlmostEqual(manager.cooccurrence.pair_mass[0, 2], 2.0)
+        self.assertAlmostEqual(manager.cooccurrence.affinities[0, 2], 1.0)
 
-    def test_index_iterable_validation_and_force_clock(self):
+    def test_index_iterable_input(self):
         manager = LabelClusterManager(3, self.config())
         manager.update([0, 1, 2], 0)
         np.testing.assert_allclose(manager.cooccurrence.marginal_mass, [1, 1, 1])
-        with self.assertRaises(ValueError):
-            manager.update([0.2, 0, 0], 1)
-        with self.assertRaises(ValueError):
-            manager.force_recluster(sample_index=10)
 
     def test_disarmed_starvation_is_visible_and_warned_once(self):
         manager = LabelClusterManager(

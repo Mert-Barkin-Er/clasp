@@ -106,13 +106,6 @@ class AdaptiveTopH:
             prediction[eligible[order[:count]]] = 1
         return prediction
 
-    def reset(self):
-        self.mean_tracker.reset()
-        self.h = self.initial_cardinality
-        self.n_updates = 0
-        self.n_changes = 0
-        return self
-
     def diagnostics(self):
         return {
             "h": int(self.h),
@@ -125,6 +118,3 @@ class AdaptiveTopH:
             "n_updates": int(self.n_updates),
             "n_changes": int(self.n_changes),
         }
-
-
-__all__ = ["AdaptiveTopH"]

@@ -29,6 +29,15 @@ def safe_divide(numer, denom):
     return np.divide(numer, denom, out=np.zeros_like(numer, dtype=float), where=denom != 0)
 
 
+def _positive_integer_or_none(value, name):
+    if value is None:
+        return None
+    numeric = float(value)
+    if (not np.isfinite(numeric) or not numeric.is_integer() or numeric < 1):
+        raise ValueError("%s must be a positive integer or None" % name)
+    return int(numeric)
+
+
 def experiment_variant(config):
     if config.partition_mode == "flat":
         partition = "flat-br"
@@ -103,32 +112,18 @@ def run_experiment_realdata(
     schema = inspect_arff_schema(arff_path)
     n_labels = schema.n_labels
     n_features = schema.n_features
-    if injected_drift_sample is not None:
-        numeric_drift_sample = float(injected_drift_sample)
-        if (not np.isfinite(numeric_drift_sample) or
-                not numeric_drift_sample.is_integer() or
-                numeric_drift_sample < 1):
-            raise ValueError(
-                "injected_drift_sample must be a positive integer or None"
-            )
-        injected_drift_sample = int(numeric_drift_sample)
-    if max_samples is not None:
-        numeric_max_samples = float(max_samples)
-        if (not np.isfinite(numeric_max_samples) or
-                not numeric_max_samples.is_integer() or
-                numeric_max_samples < 1):
-            raise ValueError("max_samples must be a positive integer or None")
-        max_samples = int(numeric_max_samples)
+    injected_drift_sample = _positive_integer_or_none(
+        injected_drift_sample, "injected_drift_sample"
+    )
+    max_samples = _positive_integer_or_none(max_samples, "max_samples")
     if config is None:
         config = TwoStageConfig()
     elif isinstance(config, dict):
         config = TwoStageConfig(**config)
 
-    np.random.seed(config.random_state)
     model = TwoStageMLDynED(n_labels=n_labels, config=config)
     if injected_drift_sample is not None:
         model.watch_trigger_fires_from(injected_drift_sample)
-    model_name = "TwoStageMLDynED"
     variant = experiment_variant(model.config)
 
     print("   Protocol: full-stream test-then-train")
@@ -167,7 +162,7 @@ def run_experiment_realdata(
 
     result = {
         "dataset": dataset_name,
-        "model": model_name,
+        "model": "TwoStageMLDynED",
         "variant": variant,
         "protocol": "full_stream_test_then_train",
         "n_train": 0,
@@ -404,7 +399,6 @@ def main(argv=None):
         ordered = sorted(results, key=lambda r: dataset_order.get(r['dataset'], len(dataset_order)))
         pd.DataFrame(ordered).to_csv(output_file, index=False)
         print(f"   [Saved to {output_file}]")
-        return ordered
 
     if args.workers <= 1 or len(arff_files) <= 1:
         for arff_file in arff_files:

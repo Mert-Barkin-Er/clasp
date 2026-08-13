@@ -31,7 +31,6 @@ class ArffStreamTests(unittest.TestCase):
         schema = inspect_arff_schema(path)
         self.assertEqual(schema.label_names, ("label0", "label1"))
         self.assertEqual(schema.feature_names, ("amount", "colour"))
-        self.assertFalse(schema.all_features_binary)
         rows = list(iter_arff_rows(path, schema))
         np.testing.assert_array_equal(rows[0][0], [2.5, 1.0])
         np.testing.assert_array_equal(rows[0][1], [1, 0])
@@ -79,17 +78,6 @@ class ArffStreamTests(unittest.TestCase):
 """)
         with self.assertRaises(ValueError):
             list(iter_arff_rows(path))
-
-    def test_binary_feature_mode_is_available_from_schema(self):
-        path = self._file("""
-@relation 'binary -C -1'
-@attribute bit0 {0,1}
-@attribute bit1 {1,0}
-@attribute label0 {0,1}
-@data
-0,1,1
-""")
-        self.assertTrue(inspect_arff_schema(path).all_features_binary)
 
     def test_dense_row_allows_one_trailing_empty_field(self):
         path = self._file("""

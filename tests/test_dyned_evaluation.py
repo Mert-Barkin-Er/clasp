@@ -37,7 +37,6 @@ class PrequentialMetricsTests(unittest.TestCase):
         )
         for target, prediction, score in zip(y_true, y_pred, scores):
             tracker.update(target, prediction, score)
-            self.assertLessEqual(tracker.buffered_rows, 1)
         result = tracker.compute()
 
         self.assertAlmostEqual(

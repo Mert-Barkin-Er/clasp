@@ -78,10 +78,6 @@ class PrequentialMultilabelMetrics:
             self._flush()
         return self
 
-    @property
-    def buffered_rows(self):
-        return len(self._targets)
-
     def _flush(self):
         if not self._targets:
             return
@@ -180,6 +176,3 @@ class PrequentialMultilabelMetrics:
             "ranking_loss": self.ranking_loss_sum / denominator,
             "average_precision": self.average_precision_sum / denominator,
         }
-
-
-__all__ = ["PrequentialMultilabelMetrics"]

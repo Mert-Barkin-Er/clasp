@@ -9,7 +9,6 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ArffSchema:
-    relation: str
     attribute_names: tuple
     attribute_types: tuple
     feature_indices: tuple
@@ -30,15 +29,6 @@ class ArffSchema:
     @property
     def n_labels(self):
         return len(self.label_indices)
-
-    @property
-    def all_features_binary(self):
-        """Whether every feature is declared as a nominal {0, 1} field."""
-        return all(
-            _is_binary_type(self.attribute_types[index])
-            for index in self.feature_indices
-        )
-
 
 def _unquote(value):
     value = str(value).strip()
@@ -166,7 +156,6 @@ def inspect_arff_schema(path):
     if not feature_indices or not label_indices:
         raise ValueError("ARFF schema must contain features and labels")
     return ArffSchema(
-        relation=relation,
         attribute_names=tuple(names),
         attribute_types=tuple(types),
         feature_indices=tuple(feature_indices),
@@ -280,6 +269,3 @@ def iter_arff_rows(path, schema=None):
                 row_number, error
             ))
         yield features, labels
-
-
-__all__ = ["ArffSchema", "inspect_arff_schema", "iter_arff_rows"]

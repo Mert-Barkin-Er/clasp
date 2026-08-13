@@ -181,6 +181,20 @@ def _safe_scaled_divide(numerator: np.ndarray, denominator: np.ndarray,
     return quotient
 
 
+def _predict_probability(model: Any, x: np.ndarray, name: str) -> float:
+    value = np.asarray(model.predict_proba(x), dtype=np.float64)
+    if value.ndim == 0:
+        probability = float(value)
+    else:
+        flat = value.ravel()
+        if flat.size == 0:
+            raise ValueError("%s returned an empty probability" % name)
+        probability = float(flat[-1])
+    if not np.isfinite(probability):
+        raise ValueError("%s returned a non-finite probability" % name)
+    return float(np.clip(probability, 0.0, 1.0))
+
+
 class OnlineRMSScaler:
     """Stable, sparse-safe online feature scaling for stage 2.
 
@@ -222,7 +236,6 @@ class OnlineRMSScaler:
         self.feature_scale = None  # type: Optional[np.ndarray]
         self.scaled_sum_sq = None  # type: Optional[np.ndarray]
         self.last_timestamp = None  # type: Optional[int]
-        self.n_updates = 0
 
     def _ensure_dimension(self, x: np.ndarray) -> None:
         if self.n_features is None:
@@ -238,10 +251,6 @@ class OnlineRMSScaler:
             self.scaled_sum_sq = np.zeros(
                 self.n_features, dtype=np.float64
             )
-
-    def _decay_factor(self, timestamp: int) -> float:
-        factor, _root_factor = self._decay_factors(timestamp)
-        return factor
 
     def _decay_factors(self, timestamp: int) -> Tuple[float, float]:
         if self.last_timestamp is None:
@@ -305,18 +314,6 @@ class OnlineRMSScaler:
         self.weight += 1.0
         self.scaled_sum_sq += scaled * scaled
         self.last_timestamp = numeric_timestamp
-        self.n_updates += 1
-
-    def diagnostics(self) -> Dict[str, Any]:
-        return {
-            "kind": "rms",
-            "decay_rate": float(self.decay_rate),
-            "scale_floor": float(self.scale_floor),
-            "clip_value": self.clip_value,
-            "weight": float(self.weight),
-            "last_timestamp": self.last_timestamp,
-            "n_updates": int(self.n_updates),
-        }
 
 
 class OnlineSparseRMSScaler(OnlineRMSScaler):
@@ -396,7 +393,7 @@ class OnlineSparseRMSScaler(OnlineRMSScaler):
         vector = _as_feature_vector(x, self.n_features)
         self._ensure_dimension(vector)
         numeric_timestamp = _strict_integer(timestamp, "timestamp")
-        factor = self._decay_factor(numeric_timestamp)
+        factor, _root_factor = self._decay_factors(numeric_timestamp)
         self.binary_mismatch_mass *= factor
         current_is_binary = (vector == 0.0) | (vector == 1.0)
         self.binary_seen &= current_is_binary
@@ -404,28 +401,24 @@ class OnlineSparseRMSScaler(OnlineRMSScaler):
         self.binary_mismatch_mass += mismatch.astype(np.float64)
         super().update(vector, numeric_timestamp)
 
-    def diagnostics(self) -> Dict[str, Any]:
-        diagnostic = super().diagnostics()
-        diagnostic["kind"] = "sparse_rms"
-        binary_seen = getattr(self, "binary_seen", None)
-        reference = getattr(self, "binary_reference", None)
-        if binary_seen is None:
-            binary_count = 0
-            inverted_count = 0
-        else:
-            binary_count = int(np.count_nonzero(binary_seen))
-            inverted_count = (
-                0 if reference is None
-                else int(np.count_nonzero(
-                    binary_seen & (reference == 1.0)
-                ))
-            )
-        diagnostic.update({
-            "binary_feature_count": binary_count,
-            "inverted_binary_feature_count": inverted_count,
-        })
-        return diagnostic
 
+def _feature_scaler(preprocessing: str, n_features: Optional[int],
+                    decay_rate: float, scale_floor: float,
+                    clip_value: Optional[float]):
+    if preprocessing not in {"none", "rms", "sparse_rms"}:
+        raise ValueError("preprocessing must be 'none', 'rms', or 'sparse_rms'")
+    if preprocessing == "none":
+        return None
+    scaler_class = (
+        OnlineSparseRMSScaler if preprocessing == "sparse_rms"
+        else OnlineRMSScaler
+    )
+    return scaler_class(
+        n_features=n_features,
+        decay_rate=decay_rate,
+        scale_floor=scale_floor,
+        clip_value=clip_value,
+    )
 
 
 class DecayedMean:
@@ -515,7 +508,6 @@ class GateWidthTracker:
         self.initial_cardinality = int(initial_cardinality)
         self.mean_tracker = DecayedMean(decay_rate, delta)
         self._r = None  # type: Optional[int]
-        self.n_updates = 0
 
     def r_for(self, n_clusters: int) -> int:
         if n_clusters < 1:
@@ -550,7 +542,6 @@ class GateWidthTracker:
             self._r = current_r
         else:
             self._r = int(np.clip(self._r, 1, n_clusters))
-        self.n_updates += 1
         return self.r_for(n_clusters)
 
     def on_partition_change(self, n_clusters: int) -> int:
@@ -601,24 +592,8 @@ class GateWidthTracker:
     def reset(self, n_clusters: Optional[int] = None) -> None:
         self.mean_tracker.reset()
         self._r = None
-        self.n_updates = 0
         if n_clusters is not None and n_clusters > 0:
             self._r = self.r_for(int(n_clusters))
-
-    def diagnostics(self, n_clusters: int) -> Dict[str, Any]:
-        return {
-            "r": self.r_for(n_clusters),
-            "r_margin": self.r_margin,
-            "threshold": self.threshold,
-            "meta_cardinality_mean": float(
-                self.mean_tracker.mean * n_clusters
-            ),
-            "meta_cardinality_bound": float(
-                self.mean_tracker.hoeffding_bound(1.0) * n_clusters),
-            "effective_sample_size": float(
-                self.mean_tracker.effective_sample_size),
-            "n_updates": int(self.n_updates),
-        }
 
 
 class OnlineLogisticRegression:
@@ -646,10 +621,6 @@ class OnlineLogisticRegression:
         self.weights = (None if self.n_features is None else
                         np.zeros(self.n_features, dtype=np.float64))
         self.bias = 0.0
-        self.n_updates = 0
-        self.positive_updates = 0
-        self.negative_updates = 0
-        self.drift_count = 0
 
     def _features(self, x: Sequence[float], initialize: bool) -> np.ndarray:
         vector = _as_feature_vector(x, self.n_features)
@@ -679,16 +650,10 @@ class OnlineLogisticRegression:
             self.drift_updates_remaining -= 1
         self.weights -= learning_rate * gradient
         self.bias -= learning_rate * error
-        self.n_updates += 1
-        if int(target) == 1:
-            self.positive_updates += 1
-        else:
-            self.negative_updates += 1
         return self
 
     def mark_drift(self) -> None:
         """Warm-start a short adaptation burst after a labeled migration."""
-        self.drift_count += 1
         self.drift_updates_remaining = max(
             self.drift_updates_remaining, self.drift_adaptation_updates
         )
@@ -716,10 +681,6 @@ class OnlineClusterActivation:
         n_labels = _strict_integer(n_labels, "n_labels")
         if n_labels < 1:
             raise ValueError("n_labels must be positive")
-        if preprocessing not in {"none", "rms", "sparse_rms"}:
-            raise ValueError(
-                "preprocessing must be 'none', 'rms', or 'sparse_rms'"
-            )
         self.n_labels = int(n_labels)
         self.n_features = (
             None if n_features is None
@@ -729,26 +690,12 @@ class OnlineClusterActivation:
             raise ValueError("n_features must be non-negative or None")
         self.learning_rate = float(learning_rate)
         self.l2 = float(l2)
-        # Validate learner hyperparameters before building any state.
-        OnlineLogisticRegression(
+        self.feature_scaler = _feature_scaler(
+            preprocessing,
             n_features=self.n_features,
-            learning_rate=self.learning_rate,
-            l2=self.l2,
-        )
-        self.preprocessing = str(preprocessing)
-        scaler_class = (
-            OnlineSparseRMSScaler
-            if self.preprocessing == "sparse_rms"
-            else OnlineRMSScaler
-        )
-        self.feature_scaler = (
-            scaler_class(
-                n_features=self.n_features,
-                decay_rate=scaler_decay,
-                scale_floor=scaler_floor,
-                clip_value=scaler_clip,
-            )
-            if self.preprocessing != "none" else None
+            decay_rate=scaler_decay,
+            scale_floor=scaler_floor,
+            clip_value=scaler_clip,
         )
         self.partition = normalize_partition(
             (
@@ -759,10 +706,6 @@ class OnlineClusterActivation:
         )
         self.models = [self._new_model() for _cluster in self.partition]
         self.n_training_samples = 0
-        self.total_model_updates = 0
-        self.partition_changes = 0
-        self.carried_model_count = 0
-        self.reset_model_count = 0
 
     def _new_model(self) -> OnlineLogisticRegression:
         return OnlineLogisticRegression(
@@ -787,20 +730,6 @@ class OnlineClusterActivation:
             return vector.copy()
         return self.feature_scaler.transform(vector)
 
-    @staticmethod
-    def _probability(model: Any, x: np.ndarray) -> float:
-        value = np.asarray(model.predict_proba(x), dtype=np.float64)
-        if value.ndim == 0:
-            probability = float(value)
-        else:
-            flat = value.ravel()
-            if flat.size == 0:
-                raise ValueError("activation model returned an empty probability")
-            probability = float(flat[-1])
-        if not np.isfinite(probability):
-            raise ValueError("activation model returned a non-finite probability")
-        return float(np.clip(probability, 0.0, 1.0))
-
     def predict_scores(
             self, x: Sequence[float],
             partition: Sequence[Sequence[int]]) -> np.ndarray:
@@ -812,7 +741,8 @@ class OnlineClusterActivation:
             return np.ones(1, dtype=np.float64)
         vector = self.transform_features(x)
         return np.asarray(
-            [self._probability(model, vector) for model in self.models],
+            [_predict_probability(model, vector, "activation model")
+             for model in self.models],
             dtype=np.float64,
         )
 
@@ -832,7 +762,6 @@ class OnlineClusterActivation:
         if self.feature_scaler is not None:
             self.feature_scaler.update(raw, timestamp)
         self.n_training_samples = timestamp
-        self.total_model_updates += len(self.models)
         return {
             "timestamp": int(timestamp),
             "active_clusters": tuple(
@@ -842,8 +771,6 @@ class OnlineClusterActivation:
             "updated_clusters": tuple(range(len(self.models))),
             "model_update_count": len(self.models),
         }
-
-    partial_fit = train
 
     def on_partition_change(
             self, old_partition: Sequence[Sequence[int]],
@@ -858,52 +785,13 @@ class OnlineClusterActivation:
             for cluster, model in zip(old_normalized, self.models)
         }
         new_models = []
-        carried = []
-        reset = []
-        for index, cluster in enumerate(new_normalized):
+        for cluster in new_normalized:
             model = old_models.get(cluster)
             if model is None:
                 model = self._new_model()
-                reset.append(index)
-            else:
-                carried.append(index)
             new_models.append(model)
         self.partition = new_normalized
         self.models = new_models
-        self.partition_changes += 1
-        self.carried_model_count += len(carried)
-        self.reset_model_count += len(reset)
-        return {
-            "carried_clusters": tuple(carried),
-            "reset_clusters": tuple(reset),
-        }
-
-    def diagnostics(self) -> Dict[str, Any]:
-        return {
-            "kind": "online_logistic_cluster_activation",
-            "partition": self.partition,
-            "n_training_samples": int(self.n_training_samples),
-            "total_model_updates": int(self.total_model_updates),
-            "partition_changes": int(self.partition_changes),
-            "carried_model_count": int(self.carried_model_count),
-            "reset_model_count": int(self.reset_model_count),
-            "per_cluster_update_counts": np.asarray(
-                [int(getattr(model, "n_updates", 0))
-                 for model in self.models],
-                dtype=np.int64,
-            ),
-            "per_cluster_positive_counts": np.asarray(
-                [int(getattr(model, "positive_updates", 0))
-                 for model in self.models],
-                dtype=np.int64,
-            ),
-            "preprocessing": self.preprocessing,
-            "feature_scaler": (
-                None
-                if self.feature_scaler is None
-                else self.feature_scaler.diagnostics()
-            ),
-        }
 
 
 class OnlineBinaryRelevance:
@@ -923,10 +811,6 @@ class OnlineBinaryRelevance:
         n_labels = _strict_integer(n_labels, "n_labels")
         if n_labels < 1:
             raise ValueError("n_labels must be positive")
-        if preprocessing not in {"none", "rms", "sparse_rms"}:
-            raise ValueError(
-                "preprocessing must be 'none', 'rms', or 'sparse_rms'"
-            )
         self.n_labels = int(n_labels)
         self.n_features = (
             None if n_features is None
@@ -935,20 +819,12 @@ class OnlineBinaryRelevance:
         if self.n_features is not None and self.n_features < 0:
             raise ValueError("n_features must be non-negative or None")
         self.conditional_training = bool(conditional_training)
-        self.preprocessing = str(preprocessing)
-        scaler_class = (
-            OnlineSparseRMSScaler
-            if self.preprocessing == "sparse_rms"
-            else OnlineRMSScaler
-        )
-        self.feature_scaler = (
-            scaler_class(
-                n_features=self.n_features,
-                decay_rate=scaler_decay,
-                scale_floor=scaler_floor,
-                clip_value=scaler_clip,
-            )
-            if self.preprocessing != "none" else None
+        self.feature_scaler = _feature_scaler(
+            preprocessing,
+            n_features=self.n_features,
+            decay_rate=scaler_decay,
+            scale_floor=scaler_floor,
+            clip_value=scaler_clip,
         )
         if model_factory is None:
             def factory(_label: int) -> OnlineLogisticRegression:
@@ -966,7 +842,6 @@ class OnlineBinaryRelevance:
         self.migration_counts = np.zeros(self.n_labels, dtype=np.int64)
         self.migration_hook_errors = deque(maxlen=100)
         self.n_training_samples = 0
-        self.total_model_updates = 0
 
     def reset_labels(self, labels: Iterable[int]) -> Tuple[int, ...]:
         """Restore never-observed nursery labels to genuinely fresh learners."""
@@ -977,30 +852,12 @@ class OnlineBinaryRelevance:
             self.models[label] = copy.deepcopy(self._model_prototypes[label])
         return reset
 
-    @staticmethod
-    def _model_probability(model: Any, x: np.ndarray) -> float:
-        value = np.asarray(model.predict_proba(x), dtype=np.float64)
-        if value.ndim == 0:
-            probability = float(value)
-        else:
-            flat = value.ravel()
-            if flat.size == 0:
-                raise ValueError("model returned an empty probability")
-            probability = float(flat[-1])
-        if not np.isfinite(probability):
-            raise ValueError("model returned a non-finite probability")
-        return float(np.clip(probability, 0.0, 1.0))
-
     def transform_features(self, x: Sequence[float]) -> np.ndarray:
         """Return the read-only stage-2 feature representation."""
         vector = _as_feature_vector(x, self.n_features)
-        preprocessing = getattr(self, "preprocessing", "none")
-        if preprocessing == "none":
+        if self.feature_scaler is None:
             return vector.copy()
-        scaler = getattr(self, "feature_scaler", None)
-        if scaler is None:
-            raise RuntimeError("stage-2 RMS preprocessing has no scaler")
-        return scaler.transform(vector)
+        return self.feature_scaler.transform(vector)
 
     def predict_proba(self, x: Sequence[float],
                       labels: Optional[Iterable[int]] = None) -> np.ndarray:
@@ -1014,17 +871,9 @@ class OnlineBinaryRelevance:
         for label in selected:
             if label < 0 or label >= self.n_labels:
                 raise ValueError("label %d is out of range" % label)
-            probabilities[label] = self._model_probability(
-                self.models[label], vector
-            )
+            probabilities[label] = _predict_probability(
+                self.models[label], vector, "model")
         return probabilities
-
-    def predict_proba_batch(self, X: Iterable[Sequence[float]],
-                            labels: Optional[Iterable[int]] = None) -> np.ndarray:
-        rows = [self.predict_proba(x, labels=labels) for x in X]
-        if not rows:
-            return np.zeros((0, self.n_labels), dtype=np.float64)
-        return np.vstack(rows)
 
     def score_gated(self, x: Sequence[float],
                     partition: Sequence[Sequence[int]],
@@ -1064,14 +913,11 @@ class OnlineBinaryRelevance:
         if scaler is not None:
             scaler.update(raw, next_timestamp)
         self.n_training_samples = next_timestamp
-        self.total_model_updates += len(updated_labels)
         return {
             "active_clusters": tuple(active_clusters),
             "updated_labels": tuple(updated_labels),
             "model_update_count": len(updated_labels),
         }
-
-    partial_fit = train
 
     @staticmethod
     def _derived_moved_labels(old_partition: Partition,
@@ -1128,35 +974,6 @@ class OnlineBinaryRelevance:
                     })
         return moved
 
-    def diagnostics(self) -> Dict[str, Any]:
-        update_counts = np.asarray(
-            [int(getattr(model, "n_updates", 0)) for model in self.models],
-            dtype=np.int64,
-        )
-        positive_counts = np.asarray(
-            [int(getattr(model, "positive_updates", 0))
-             for model in self.models],
-            dtype=np.int64,
-        )
-        return {
-            "n_training_samples": int(self.n_training_samples),
-            "total_model_updates": int(self.total_model_updates),
-            "per_label_update_counts": update_counts,
-            "per_label_positive_counts": positive_counts,
-            "migration_counts": self.migration_counts.copy(),
-            "migration_hook_errors": tuple(self.migration_hook_errors),
-            "conditional_training": bool(
-                getattr(self, "conditional_training", True)
-            ),
-            "preprocessing": getattr(self, "preprocessing", "none"),
-            "feature_scaler": (
-                None
-                if getattr(self, "feature_scaler", None) is None
-                else self.feature_scaler.diagnostics()
-            ),
-        }
-
-
 def combine_two_stage_scores(
         stage1_scores: Sequence[float], label_probabilities: Sequence[float],
         partition: Sequence[Sequence[int]], gated_clusters: Iterable[int],
@@ -1192,11 +1009,6 @@ class TwoStagePrediction:
     gate: GateSelection
     label_probabilities: np.ndarray
     combined_scores: np.ndarray
-
-    @property
-    def activation_scores(self) -> np.ndarray:
-        """Semantic alias for the legacy ``stage1_scores`` field name."""
-        return self.stage1_scores
 
 
 class TwoStageLabelClusterModel:
@@ -1265,7 +1077,6 @@ class TwoStageLabelClusterModel:
                 "label-cluster activation"
             )
         self.activation = activation
-        self.stage1 = activation
         self.stage2 = stage2
         self.partition = normalized
         self.gamma = float(gamma)
@@ -1275,7 +1086,6 @@ class TwoStageLabelClusterModel:
             decay_rate=gate_decay,
             delta=delta,
         )
-        self.last_activation_partition_change = None
 
     def _read_partition(self,
                         partition: Sequence[Sequence[int]]) -> Partition:
@@ -1310,46 +1120,6 @@ class TwoStageLabelClusterModel:
             combined_scores=combined,
         )
 
-    def predict_scores(self, x: Sequence[float],
-                       partition: Sequence[Sequence[int]]) -> np.ndarray:
-        """Return all current combined label scores without mutation."""
-        return self.score(x, partition).combined_scores
-
-    def predict_scores_batch(
-            self, X: Iterable[Sequence[float]],
-            partition: Sequence[Sequence[int]]) -> np.ndarray:
-        """Read-only current-state batch scoring for threshold optimization."""
-        rows = [self.predict_scores(x, partition) for x in X]
-        if not rows:
-            return np.zeros((0, self.n_labels), dtype=np.float64)
-        return np.vstack(rows)
-
-    # Explicit alias used by integration code to signal that the model state is
-    # intentionally frozen during threshold-window rescoring.
-    score_current_state_batch = predict_scores_batch
-
-    def predict(self, x: Sequence[float],
-                partition: Sequence[Sequence[int]],
-                thresholds: Sequence[float]) -> np.ndarray:
-        threshold_array = np.asarray(thresholds, dtype=np.float64)
-        if threshold_array.ndim == 0:
-            threshold_array = np.full(
-                self.n_labels, float(threshold_array), dtype=np.float64
-            )
-        if threshold_array.shape != (self.n_labels,):
-            raise ValueError("thresholds must be scalar or length n_labels")
-        result = self.score(x, partition)
-        prediction = result.combined_scores >= threshold_array
-        # A zero threshold must not turn deliberately unscored labels positive.
-        eligible = np.zeros(self.n_labels, dtype=bool)
-        normalized = self._read_partition(partition)
-        for cluster_index in result.gate.gated_clusters:
-            labels = np.asarray(
-                normalized[cluster_index], dtype=np.int64
-            )
-            eligible[labels] = True
-        return np.logical_and(prediction, eligible).astype(np.int32)
-
     def train(self, x: Sequence[float], y: Iterable[int],
               partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
         """Train all activators and BR learners in true-active clusters."""
@@ -1380,8 +1150,6 @@ class TwoStageLabelClusterModel:
             "gate_r": gate_r,
         }
 
-    partial_fit = train
-
     def on_partition_change(
             self, old_partition: Sequence[Sequence[int]],
             new_partition: Sequence[Sequence[int]],
@@ -1401,7 +1169,7 @@ class TwoStageLabelClusterModel:
                     raise ValueError(
                         "moved label %d is out of range" % label
                     )
-        activation_change = self.activation.on_partition_change(
+        self.activation.on_partition_change(
             old_normalized, new_normalized
         )
         moved = self.stage2.on_partition_change(
@@ -1412,7 +1180,6 @@ class TwoStageLabelClusterModel:
             self.gate_tracker.on_partition_change(len(new_normalized))
         else:
             self.gate_tracker.reset(len(new_normalized))
-        self.last_activation_partition_change = activation_change
         return moved
 
     def error_diagnostics(
@@ -1444,12 +1211,6 @@ class TwoStageLabelClusterModel:
             label for label in true_labels
             if int(membership[label]) not in activated_set
         )
-        scored_labels = tuple(
-            label
-            for cluster_index in activated_clusters
-            for label in normalized[cluster_index]
-        )
-
         if prediction is not None and thresholds is not None:
             raise ValueError("supply prediction or thresholds, not both")
         br_missed_labels = ()  # type: Tuple[int, ...]
@@ -1482,70 +1243,14 @@ class TwoStageLabelClusterModel:
         false_negative_labels = tuple(sorted(
             set(activation_missed_labels).union(br_missed_labels)
         ))
-        denominator_labels = max(1, len(true_labels))
-        denominator_clusters = max(1, len(true_clusters))
         return {
             "true_labels": true_labels,
             "false_negative_labels": false_negative_labels,
             "true_active_clusters": true_clusters,
-            "activated_clusters": activated_clusters,
-            "scored_labels": scored_labels,
             "activation_missed_clusters": activation_missed_clusters,
             "activation_missed_labels": activation_missed_labels,
             "br_missed_labels": br_missed_labels,
             "false_positive_activated_clusters": (
                 false_positive_activated_clusters
             ),
-            "decision_evaluated": (
-                thresholds is not None or prediction is not None
-            ),
-            "activation_cluster_miss_rate": (
-                len(activation_missed_clusters) / denominator_clusters
-            ),
-            "activation_label_miss_rate": (
-                len(activation_missed_labels) / denominator_labels
-            ),
-            "br_label_miss_rate": (
-                len(br_missed_labels) / denominator_labels
-            ),
-            "missed_labels": false_negative_labels,
-            "label_miss_rate": (
-                len(false_negative_labels) / denominator_labels
-            ),
         }
-
-    def diagnostics(self) -> Dict[str, Any]:
-        n_clusters = len(self.partition)
-        activation_diagnostics = self.activation.diagnostics()
-        return {
-            "partition": self.partition,
-            "feature_microclusters_enabled": False,
-            "stage2_input_source": "raw",
-            "gamma": self.gamma,
-            "activation": activation_diagnostics,
-            "stage1": activation_diagnostics,
-            "stage2": self.stage2.diagnostics(),
-            "gate": self.gate_tracker.diagnostics(n_clusters),
-            "last_activation_partition_change": (
-                self.last_activation_partition_change
-            ),
-        }
-
-
-__all__ = [
-    "DecayedMean",
-    "GateSelection",
-    "GateWidthTracker",
-    "OnlineBinaryRelevance",
-    "OnlineClusterActivation",
-    "OnlineLogisticRegression",
-    "OnlineRMSScaler",
-    "OnlineSparseRMSScaler",
-    "TwoStageLabelClusterModel",
-    "TwoStagePrediction",
-    "combine_two_stage_scores",
-    "label_to_cluster",
-    "meta_label_vector",
-    "normalize_partition",
-    "positive_label_mask",
-]

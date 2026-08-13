@@ -44,7 +44,6 @@ class StandardizerTests(unittest.TestCase):
             [np.sqrt(2.0), np.sqrt(2.0)],
         )
         self.assertEqual(scaler.weight, 2.0)
-        self.assertEqual(scaler.diagnostics()["kind"], "rms")
 
     def test_rms_scaler_clips_and_rejects_invalid_configuration(self):
         scaler = OnlineRMSScaler(n_features=2, clip_value=3.0)
@@ -108,10 +107,13 @@ class StandardizerTests(unittest.TestCase):
         np.testing.assert_array_equal(
             scaler.transform([0.0, 0.0, 1.0]), [-10.0, 0.0, 0.0]
         )
-        diagnostic = scaler.diagnostics()
-        self.assertEqual(diagnostic["kind"], "sparse_rms")
-        self.assertEqual(diagnostic["binary_feature_count"], 3)
-        self.assertEqual(diagnostic["inverted_binary_feature_count"], 2)
+        self.assertEqual(np.count_nonzero(scaler.binary_seen), 3)
+        self.assertEqual(
+            np.count_nonzero(
+                scaler.binary_seen & (scaler.binary_reference == 1.0)
+            ),
+            2,
+        )
 
     def test_sparse_rms_falls_back_to_raw_rms_on_current_nonbinary_value(self):
         scaler = OnlineSparseRMSScaler(
@@ -173,9 +175,8 @@ class GateTests(unittest.TestCase):
         for timestamp in range(1, 101):
             tracker.update(5, 5, timestamp)
         tracker.on_partition_change(2)
-        diagnostic = tracker.diagnostics(2)
-        self.assertEqual(diagnostic["meta_cardinality_mean"], 2.0)
-        self.assertLessEqual(diagnostic["r"], 2)
+        self.assertEqual(tracker.mean_tracker.mean * 2, 2.0)
+        self.assertLessEqual(tracker.r_for(2), 2)
 
 
 class ClusterActivationTests(unittest.TestCase):
@@ -200,27 +201,13 @@ class ClusterActivationTests(unittest.TestCase):
         np.testing.assert_array_equal(update["targets"], [1, 0])
         self.assertEqual(update["updated_clusters"], (0, 1))
         self.assertEqual(update["model_update_count"], 2)
-        self.assertEqual(
-            [model.n_updates for model in activation.models], [1, 1]
-        )
-        self.assertEqual(
-            [model.positive_updates for model in activation.models], [1, 0]
-        )
-        self.assertEqual(
-            [model.negative_updates for model in activation.models], [0, 1]
-        )
-        self.assertEqual(activation.feature_scaler.n_updates, 1)
+        self.assertGreater(activation.models[0].bias, 0.0)
+        self.assertLess(activation.models[1].bias, 0.0)
+        self.assertEqual(activation.feature_scaler.last_timestamp, 1)
 
         scores = activation.predict_scores([1.0], partition)
         self.assertGreater(scores[0], 0.5)
         self.assertLess(scores[1], 0.5)
-        diagnostic = activation.diagnostics()
-        self.assertEqual(
-            diagnostic["kind"], "online_logistic_cluster_activation"
-        )
-        np.testing.assert_array_equal(
-            diagnostic["per_cluster_update_counts"], [1, 1]
-        )
 
     def test_exact_cluster_models_survive_partition_migration(self):
         old = ((0, 1), (2, 3))
@@ -239,25 +226,20 @@ class ClusterActivationTests(unittest.TestCase):
         }
         scaler_before = pickle.dumps(activation.feature_scaler)
 
-        migration = activation.on_partition_change(old, new)
+        activation.on_partition_change(old, new)
 
-        self.assertEqual(migration["carried_clusters"], (2,))
-        self.assertEqual(migration["reset_clusters"], (0, 1))
         self.assertIs(activation.models[2], old_models[(2, 3)])
         self.assertNotIn(old_models[(0, 1)], activation.models)
-        self.assertEqual(
-            [activation.models[index].n_updates for index in (0, 1)],
-            [0, 0],
-        )
+        for index in (0, 1):
+            np.testing.assert_array_equal(
+                activation.models[index].weights, [0.0]
+            )
+            self.assertEqual(activation.models[index].bias, 0.0)
         np.testing.assert_array_equal(
             activation.predict_scores([1.0], new)[:2], [0.5, 0.5]
         )
         self.assertEqual(scaler_before, pickle.dumps(activation.feature_scaler))
         self.assertEqual(activation.n_training_samples, 1)
-        diagnostic = activation.diagnostics()
-        self.assertEqual(diagnostic["partition_changes"], 1)
-        self.assertEqual(diagnostic["carried_model_count"], 1)
-        self.assertEqual(diagnostic["reset_model_count"], 2)
 
     def test_single_cluster_is_the_exact_flat_activation_anchor(self):
         partition = ((0, 1, 2),)
@@ -274,7 +256,7 @@ class ClusterActivationTests(unittest.TestCase):
         np.testing.assert_array_equal(
             activation.predict_scores([-999.0], partition), [1.0]
         )
-        self.assertEqual(activation.models[0].negative_updates, 1)
+        self.assertLess(activation.models[0].bias, 0.0)
 
 
 class Stage2Tests(unittest.TestCase):
@@ -284,17 +266,15 @@ class Stage2Tests(unittest.TestCase):
             scaler_decay=0.0, scaler_clip=10.0,
         )
         stage2.train([100.0, 0.0], [1, 0], ((0, 1),))
-        self.assertEqual(stage2.feature_scaler.n_updates, 1)
+        self.assertEqual(stage2.feature_scaler.last_timestamp, 1)
         np.testing.assert_array_equal(
             stage2.transform_features([0.0, 0.0]), [0.0, 0.0]
         )
         np.testing.assert_allclose(
             stage2.transform_features([100.0, 0.0]), [1.0, 0.0]
         )
-        diagnostic = stage2.diagnostics()
-        self.assertEqual(diagnostic["preprocessing"], "sparse_rms")
-        self.assertEqual(diagnostic["feature_scaler"]["kind"], "sparse_rms")
-        self.assertEqual(diagnostic["feature_scaler"]["decay_rate"], 0.0)
+        self.assertIsInstance(stage2.feature_scaler, OnlineSparseRMSScaler)
+        self.assertEqual(stage2.feature_scaler.decay_rate, 0.0)
 
     def test_rms_scaler_updates_once_per_row_and_survives_label_reset(self):
         class RecordingLearner:
@@ -320,7 +300,7 @@ class Stage2Tests(unittest.TestCase):
         partition = ((0, 1, 2),)
         stage2.train([4.0, 0.0], [1, 0, 1], partition)
         stage2.train([4.0, 0.0], [0, 1, 0], partition)
-        self.assertEqual(stage2.feature_scaler.n_updates, 2)
+        self.assertEqual(stage2.feature_scaler.last_timestamp, 2)
         for learner in stage2.models:
             self.assertEqual(learner.n_updates, 2)
             np.testing.assert_array_equal(learner.rows[1], [1.0, 0.0])
@@ -343,7 +323,7 @@ class Stage2Tests(unittest.TestCase):
         stage2 = OnlineBinaryRelevance(3, n_features=1, drift_response=fail)
         moved = stage2.on_partition_change(old, new)
         self.assertEqual(moved, (0, 1, 2))
-        self.assertEqual(len(stage2.diagnostics()["migration_hook_errors"]), 3)
+        self.assertEqual(len(stage2.migration_hook_errors), 3)
 
     def test_index_iterable_is_strict_without_breaking_all_label_indices(self):
         np.testing.assert_array_equal(
@@ -360,9 +340,10 @@ class Stage2Tests(unittest.TestCase):
         update = stage2.train([1.0], [1, 0, 0], partition)
         self.assertEqual(update["active_clusters"], (0,))
         self.assertEqual(update["updated_labels"], (0, 1))
-        self.assertEqual(stage2.models[0].positive_updates, 1)
-        self.assertEqual(stage2.models[1].negative_updates, 1)
-        self.assertEqual(stage2.models[2].n_updates, 0)
+        self.assertGreater(stage2.models[0].bias, 0.0)
+        self.assertLess(stage2.models[1].bias, 0.0)
+        np.testing.assert_array_equal(stage2.models[2].weights, [0.0])
+        self.assertEqual(stage2.models[2].bias, 0.0)
 
         self.assertGreater(stage2.predict_proba([1.0])[0], 0.5)
         self.assertLess(stage2.predict_proba([1.0])[1], 0.5)
@@ -383,12 +364,8 @@ class Stage2Tests(unittest.TestCase):
         self.assertEqual(positive["updated_labels"], (0, 1, 2))
         self.assertEqual(empty["active_clusters"], ())
         self.assertEqual(empty["updated_labels"], (0, 1, 2))
-        self.assertEqual([model.n_updates for model in stage2.models], [2, 2, 2])
-        self.assertEqual(
-            [model.negative_updates for model in stage2.models],
-            [1, 2, 2],
-        )
-        self.assertFalse(stage2.diagnostics()["conditional_training"])
+        self.assertTrue(all(model.weights is not None for model in stage2.models))
+        self.assertFalse(stage2.conditional_training)
 
     def test_models_survive_partition_migration(self):
         old = ((0, 1), (2,))
@@ -442,17 +419,16 @@ class OrchestratorTests(unittest.TestCase):
             },
         )
 
-    def test_prediction_and_batch_scoring_do_not_mutate_state(self):
+    def test_scoring_does_not_mutate_state(self):
         partition = ((0, 1), (2,))
         model = self._model(partition)
         model.train([0.0], [1, 0, 0], partition)
         before = pickle.dumps(model)
-        single = model.predict_scores([0.0], partition)
-        batch = model.score_current_state_batch([[0.0], [0.0]], partition)
+        first = model.score([0.0], partition).combined_scores
+        second = model.score([0.0], partition).combined_scores
         after = pickle.dumps(model)
         self.assertEqual(before, after)
-        np.testing.assert_allclose(batch[0], single)
-        np.testing.assert_allclose(batch[1], single)
+        np.testing.assert_allclose(first, second)
 
     def test_score_activates_clusters_and_calibrates_conditional_br(self):
         partition = ((0, 1), (2,))
@@ -479,10 +455,9 @@ class OrchestratorTests(unittest.TestCase):
                 0.0,
             ],
         )
-        self.assertIs(model.stage1, model.activation)
+        self.assertFalse(hasattr(model, "stage1"))
         self.assertTrue(hasattr(model, "gate_tracker"))
         self.assertTrue(model.stage2.conditional_training)
-        self.assertFalse(model.diagnostics()["feature_microclusters_enabled"])
 
     def test_model_rejects_injected_unconditional_stage2(self):
         stage2 = OnlineBinaryRelevance(
@@ -498,7 +473,7 @@ class OrchestratorTests(unittest.TestCase):
             2, partition=((0, 1),), n_features=1,
             stage2_kwargs={"preprocessing": "sparse_rms"},
         )
-        self.assertEqual(model.diagnostics()["stage2_input_source"], "raw")
+        self.assertIsInstance(model.stage2.feature_scaler, OnlineSparseRMSScaler)
         self.assertTrue(model.stage2.conditional_training)
 
     def test_partition_change_migrates_activators_and_stage2_models(self):
@@ -512,13 +487,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(model.partition, new)
         self.assertEqual(identities, tuple(id(item) for item in model.stage2.models))
         self.assertEqual(model.activation.partition, new)
-        self.assertEqual(
-            model.last_activation_partition_change["carried_clusters"], ()
-        )
-        self.assertEqual(
-            model.last_activation_partition_change["reset_clusters"], (0, 1)
-        )
-        self.assertIs(model.stage1, model.activation)
+        self.assertFalse(hasattr(model, "stage1"))
         self.assertTrue(hasattr(model, "gate_tracker"))
         np.testing.assert_array_equal(model.stage2.migration_counts, [0, 1, 1])
 
@@ -567,11 +536,6 @@ class OrchestratorTests(unittest.TestCase):
             diagnostic["false_positive_activated_clusters"], (2,)
         )
         self.assertEqual(diagnostic["false_negative_labels"], (0, 1))
-        self.assertEqual(diagnostic["scored_labels"], (0, 2))
-        self.assertEqual(diagnostic["label_miss_rate"], 1.0)
-        self.assertEqual(diagnostic["activation_cluster_miss_rate"], 0.5)
-        self.assertEqual(diagnostic["activation_label_miss_rate"], 0.5)
-        self.assertEqual(diagnostic["br_label_miss_rate"], 0.5)
 
     def test_single_cluster_matches_flat_stage2_scores(self):
         partition = ((0, 1, 2),)
@@ -585,7 +549,7 @@ class OrchestratorTests(unittest.TestCase):
             model.train(x, y, partition)
         flat_probabilities = model.stage2.predict_proba([1.0])
         np.testing.assert_array_equal(
-            model.predict_scores([1.0], partition), flat_probabilities
+            model.score([1.0], partition).combined_scores, flat_probabilities
         )
 
     def test_train_updates_only_labels_in_true_active_clusters(self):
@@ -603,12 +567,13 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(second["model_update_count"], 0)
         self.assertEqual(first["activation_model_update_count"], 2)
         self.assertEqual(second["activation_model_update_count"], 2)
-        self.assertEqual(
-            [item.n_updates for item in model.stage2.models], [1, 1, 0]
-        )
-        self.assertEqual(
-            [item.n_updates for item in model.activation.models], [2, 2]
-        )
+        self.assertIsNotNone(model.stage2.models[0].weights)
+        self.assertIsNotNone(model.stage2.models[1].weights)
+        np.testing.assert_array_equal(model.stage2.models[2].weights, [0.0])
+        self.assertEqual(model.stage2.models[2].bias, 0.0)
+        self.assertTrue(all(
+            item.weights is not None for item in model.activation.models
+        ))
 
     def test_train_shares_one_shot_targets_between_both_layers(self):
         partition = ((0, 1), (2,))
@@ -618,14 +583,12 @@ class OrchestratorTests(unittest.TestCase):
 
         self.assertEqual(update["active_clusters"], (0,))
         self.assertEqual(update["updated_labels"], (0, 1))
-        self.assertEqual(
-            [item.positive_updates for item in model.activation.models],
-            [1, 0],
-        )
-        self.assertEqual(
-            [item.positive_updates for item in model.stage2.models],
-            [1, 0, 0],
-        )
+        self.assertGreater(model.activation.models[0].bias, 0.0)
+        self.assertLess(model.activation.models[1].bias, 0.0)
+        self.assertGreater(model.stage2.models[0].bias, 0.0)
+        self.assertLess(model.stage2.models[1].bias, 0.0)
+        np.testing.assert_array_equal(model.stage2.models[2].weights, [0.0])
+        self.assertEqual(model.stage2.models[2].bias, 0.0)
 
 
 if __name__ == "__main__":

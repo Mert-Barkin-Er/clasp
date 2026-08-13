@@ -98,21 +98,6 @@ class AdaptiveTopHTests(unittest.TestCase):
         )
         self.assertEqual(default.top_h_tracker.n_updates, 0)
 
-    def test_top_h_round_trip_preserves_adaptive_state(self):
-        model = TwoStageMLDynED(
-            3, config=small_config(
-                decision_mode="top_h", top_h_initial_cardinality=1
-            )
-        )
-        trace = model.predict_detailed([0.0])
-        model.learn_one([0.0], [1, 1, 0], prediction_trace=trace)
-        restored = TwoStageMLDynED.loads(model.dumps())
-        self.assertEqual(restored.top_h_tracker.h, model.top_h_tracker.h)
-        np.testing.assert_array_equal(
-            restored.predict_detailed([0.2]).prediction,
-            model.predict_detailed([0.2]).prediction,
-        )
-
     def test_top_h_is_restricted_to_labels_in_activated_clusters(self):
         model = TwoStageMLDynED(
             4, config=small_config(
@@ -178,12 +163,6 @@ class AdaptiveTopHTests(unittest.TestCase):
         self.assertEqual(diagnostic["activation_missed_labels"], (2,))
         self.assertEqual(diagnostic["br_missed_labels"], (1,))
         self.assertEqual(diagnostic["activation_missed_clusters"], (1,))
-        self.assertEqual(diagnostic["scored_labels"], (0, 1))
-        self.assertAlmostEqual(diagnostic["label_miss_rate"], 2.0 / 3.0)
-        self.assertAlmostEqual(
-            diagnostic["activation_label_miss_rate"], 1.0 / 3.0
-        )
-        self.assertAlmostEqual(diagnostic["br_label_miss_rate"], 1.0 / 3.0)
 
     def test_nonfinite_configuration_and_fractional_time_are_rejected(self):
         with self.assertRaises(ValueError):

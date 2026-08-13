@@ -116,6 +116,3 @@ def compact_model_diagnostics(model, injected_drift_sample=None):
             ),
         })
     return result
-
-
-__all__ = ["compact_model_diagnostics"]
