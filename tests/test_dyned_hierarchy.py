@@ -495,6 +495,47 @@ class TwoStageFacadeTests(unittest.TestCase):
         self.assertEqual(model.diagnostics()["adwin"]["raw_detections"], 1)
         self.assertEqual(model.adwin_drift_count, 0)
 
+    def test_two_sided_adwin_retrains_on_an_improvement_alarm(self):
+        model = TwoStageMLDynED(
+            2,
+            config=small_config(
+                adwin_deterioration_only=False,
+                enable_global_trigger=False,
+                enable_cohesion_trigger=False,
+                adwin_retrain_window_size=1,
+            ),
+        )
+        detector = ScriptedADWIN(
+            fire_at=1, retained_width=1, alarm_estimation=0.0
+        )
+        detector.estimation = 1.0
+        detector.width = 4
+        model._adwin_detector = detector
+        old_model = model.model
+        old_activation = tuple(old_model.activation.models)
+        old_stage2 = tuple(old_model.stage2.models)
+
+        trace = model.predict_detailed([0.0])
+        trace.prediction[:] = [1, 1]
+        model.learn_one([0.0], [0, 0], prediction_trace=trace)
+
+        diagnostics = model.diagnostics()["adwin"]
+        self.assertEqual(diagnostics["raw_detections"], 1)
+        self.assertEqual(diagnostics["drifts"], 1)
+        self.assertEqual(diagnostics["classifier_retrains"], 1)
+        self.assertEqual(diagnostics["cluster_retrains"], 1)
+        self.assertEqual(diagnostics["last_replay_size"], 1)
+        self.assertIsNot(model.model, old_model)
+        self.assertTrue(all(
+            learner not in old_activation
+            for learner in model.model.activation.models
+        ))
+        self.assertTrue(all(
+            learner not in old_stage2
+            for learner in model.model.stage2.models
+        ))
+        self.assertFalse(detector.acknowledged)
+
     def test_adwin_configuration_is_validated(self):
         for overrides in (
             {"adwin_delta": 0.0},

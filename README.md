@@ -128,6 +128,29 @@ checkpoint helpers.
 
 ## Evaluation runners
 
+The synthetic runner reads exactly the five project streams from `datasets/`:
+`SynRBFRec`, `SynRBFInc`, `SynHPSud`, `SynHPRec`, and `SynHPInc`. It does not
+mix the real-data ARFF files into the synthetic summary. Run the complete
+ADWIN-enabled suite with:
+
+```text
+python main.py
+```
+
+The synthetic runner responds to every ADWIN alarm by default, rebuilding
+both classifier stages and the label clusters. Its console and CSV report raw
+alarms, accepted alarms, classifier and cluster retraining counts, replayed
+rows, and the last detected drift. Use a matched on/off experiment when the
+cumulative metrics are too close to distinguish by inspection:
+
+```text
+python main.py --compare-adwin
+python main.py --dataset SynHPInc --compare-adwin
+```
+
+Use `--adwin-worse-only` to ignore detected error decreases, or
+`--disable-adwin` for a single no-ADWIN arm.
+
 The real-data runner reads dense and sparse ARFF files incrementally and uses
 full-stream test-then-train evaluation with bounded metric buffers:
 
@@ -184,7 +207,7 @@ python main_realdata.py --disable-adwin
 The flat partition bypasses cluster selection and is the exact full-BR
 equivalence anchor. Other partition arms compare activation quality,
 selective compute, structural adaptation, and model migration. `main.py` uses
-the same ARFF schema decoder and model for the synthetic-stream suite.
+the same ARFF schema decoder and model for the five-stream synthetic suite.
 
 `generate_comparison.py` recognizes adaptive-partition result files. It writes
 average ranks plus complete-case Friedman statistics and Nemenyi pairwise

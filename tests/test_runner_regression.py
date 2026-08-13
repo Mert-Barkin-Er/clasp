@@ -13,7 +13,16 @@ from generate_comparison import (
     result_model_name,
     run_comparison,
 )
-from main import load_synthetic_arff, run_experiment
+from main import (
+    SYNTHETIC_DATASET_NAMES,
+    _save_results,
+    _synthetic_output_filename,
+    discover_synthetic_arffs,
+    load_synthetic_arff,
+    main as run_synthetic_main,
+    parse_args as parse_synthetic_args,
+    run_experiment,
+)
 from main_realdata import (
     experiment_variant,
     main as run_realdata_main,
@@ -24,6 +33,165 @@ from main_realdata import (
 
 
 class RealDataRunnerRegressionTests(unittest.TestCase):
+    def test_synthetic_result_files_and_atomic_temps_are_unique(self):
+        first_name = _synthetic_output_filename()
+        second_name = _synthetic_output_filename()
+        self.assertNotEqual(first_name, second_name)
+        self.assertTrue(first_name.endswith(".csv"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = os.path.join(directory, first_name)
+            seen_paths = []
+
+            def write_frame(path, index=False):
+                seen_paths.append(path)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("dataset\nSynHPInc\n")
+
+            with mock.patch(
+                "main.pd.DataFrame.to_csv", side_effect=write_frame
+            ):
+                _save_results([{"dataset": "SynHPInc"}], output_path)
+
+            self.assertEqual(len(seen_paths), 1)
+            self.assertNotEqual(seen_paths[0], output_path + ".tmp")
+            self.assertTrue(os.path.isfile(output_path))
+            self.assertFalse(os.path.exists(seen_paths[0]))
+
+    def test_synthetic_discovery_selects_exact_five_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in SYNTHETIC_DATASET_NAMES + ("Medical.arff",):
+                with open(
+                    os.path.join(directory, name), "w", encoding="utf-8"
+                ) as handle:
+                    handle.write("@relation placeholder\n")
+
+            discovered = discover_synthetic_arffs(directory)
+            self.assertEqual(
+                [os.path.basename(path) for path in discovered],
+                list(SYNTHETIC_DATASET_NAMES),
+            )
+            selected = discover_synthetic_arffs(
+                directory, requested=["synhpinc", "SynRBFRec.arff"]
+            )
+            self.assertEqual(
+                [os.path.basename(path) for path in selected],
+                ["SynRBFRec.arff", "SynHPInc.arff"],
+            )
+
+    def test_synthetic_cli_defaults_to_retraining_on_every_adwin_alarm(self):
+        args = parse_synthetic_args([])
+        self.assertTrue(os.path.isabs(args.datasets_path))
+        self.assertFalse(args.disable_adwin)
+        self.assertFalse(args.compare_adwin)
+        self.assertFalse(args.adwin_deterioration_only)
+        self.assertTrue(
+            parse_synthetic_args([
+                "--adwin-worse-only"
+            ]).adwin_deterioration_only
+        )
+        for option, value in (
+            ("--adwin-delta", "1"),
+            ("--adwin-clock", "0"),
+            ("--adwin-retrain-window-size", "0"),
+        ):
+            with self.subTest(option=option):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        parse_synthetic_args([option, value])
+
+    def test_synthetic_main_runs_only_five_matched_adwin_arms(self):
+        paths = [
+            os.path.join("synthetic", name)
+            for name in SYNTHETIC_DATASET_NAMES
+        ]
+
+        def fake_run(_path, dataset_name, batch_train_ratio=0.0, config=None):
+            return {
+                "dataset": dataset_name,
+                "adwin_arm": "on" if config.enable_adwin else "off",
+            }
+
+        output = io.StringIO()
+        with mock.patch(
+            "main.discover_synthetic_arffs", return_value=paths
+        ) as discover:
+            with mock.patch(
+                "main.preflight_adwin", return_value="test-backend"
+            ) as preflight:
+                with mock.patch(
+                "main.run_experiment", side_effect=fake_run
+                ) as run_dataset:
+                    with mock.patch("main._save_results"):
+                        with mock.patch("main._print_summary"):
+                            with mock.patch("main._print_adwin_comparison"):
+                                with contextlib.redirect_stdout(output):
+                                    status = run_synthetic_main([
+                                        "--compare-adwin"
+                                    ])
+
+        discover.assert_called_once()
+        preflight.assert_called_once()
+        self.assertEqual(run_dataset.call_count, 10)
+        configs = [
+            call.kwargs["config"] for call in run_dataset.call_args_list
+        ]
+        self.assertEqual(
+            [config.enable_adwin for config in configs],
+            [True, False] * 5,
+        )
+        self.assertTrue(all(
+            not config.adwin_deterioration_only for config in configs
+        ))
+        self.assertEqual(status, 0)
+        self.assertIn("Found 5 datasets", output.getvalue())
+
+    def test_synthetic_main_does_not_claim_unsaved_results(self):
+        path = os.path.join("synthetic", "SynHPInc.arff")
+        output = io.StringIO()
+        with mock.patch(
+            "main.discover_synthetic_arffs", return_value=[path]
+        ):
+            with mock.patch(
+                "main.preflight_adwin", return_value="test-backend"
+            ):
+                with mock.patch(
+                    "main.run_experiment",
+                    return_value={"dataset": "SynHPInc"},
+                ):
+                    with mock.patch(
+                        "main._save_results",
+                        side_effect=OSError("disk full"),
+                    ):
+                        with contextlib.redirect_stdout(output):
+                            status = run_synthetic_main([
+                                "--dataset", "SynHPInc"
+                            ])
+
+        self.assertEqual(status, 1)
+        self.assertIn("ERROR saving results: disk full", output.getvalue())
+        self.assertNotIn("Results saved to:", output.getvalue())
+
+    def test_synthetic_main_handles_adwin_preflight_failure(self):
+        path = os.path.join("synthetic", "SYNHPINC.ARFF")
+        output = io.StringIO()
+        with mock.patch(
+            "main.discover_synthetic_arffs", return_value=[path]
+        ):
+            with mock.patch(
+                "main.preflight_adwin",
+                side_effect=RuntimeError("native probe failed"),
+            ):
+                with mock.patch("main.run_experiment") as run_dataset:
+                    with contextlib.redirect_stdout(output):
+                        status = run_synthetic_main([
+                            "--dataset", "SynHPInc"
+                        ])
+
+        self.assertEqual(status, 1)
+        run_dataset.assert_not_called()
+        self.assertIn("ADWIN initialization failed", output.getvalue())
+
     def test_adwin_preflight_can_be_disabled_without_loading_a_backend(self):
         with mock.patch("main_realdata.ADWINDetector") as detector_type:
             self.assertIsNone(
@@ -251,6 +419,13 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(len(Y), 4)
         self.assertEqual(feature_names, ["x"])
         self.assertEqual(label_names, ["label0", "label1"])
+
+    def test_synthetic_partial_dict_config_keeps_every_alarm_policy(self):
+        result = run_experiment(
+            self._arff_file(), "runner-toy", config={"random_state": 7}
+        )
+        self.assertFalse(result["adwin_deterioration_only"])
+        self.assertIn("two-sided", result["variant"])
 
     def test_standard_runner_keeps_warmup_out_of_prequential_count(self):
         result = run_experiment(
