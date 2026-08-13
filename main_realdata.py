@@ -5,7 +5,11 @@ import numpy as np
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
-from dyned_adwin import ADWINDetector
+from dyned_adwin import (
+    ADWIN_IMPLEMENTATION_VERSION,
+    ADWIN_SOURCE_PATH,
+    ADWINDetector,
+)
 from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
@@ -413,6 +417,9 @@ def main(argv=None):
     print("No-Feature-Clusters ML-DynED")
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
+    print("Source: %s" % PROJECT_DIR)
+    print("ADWIN adapter: %s" % ADWIN_IMPLEMENTATION_VERSION)
+    print("ADWIN source: %s" % ADWIN_SOURCE_PATH)
 
     datasets_path = args.datasets_path
     if not os.path.isdir(datasets_path):

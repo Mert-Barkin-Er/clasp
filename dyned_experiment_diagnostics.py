@@ -77,6 +77,9 @@ def compact_model_diagnostics(model, injected_drift_sample=None):
         "trigger_fire_timeline": trigger_timeline,
         "adwin_enabled": bool(adwin.get("enabled", False)),
         "adwin_backend": adwin.get("backend"),
+        "adwin_backend_failures": "; ".join(
+            str(failure) for failure in adwin.get("backend_failures", [])
+        ),
         "adwin_drift_count": int(adwin.get("drifts", 0)),
         "adwin_raw_detection_count": int(
             adwin.get("raw_detections", 0)

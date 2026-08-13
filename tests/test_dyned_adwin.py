@@ -53,7 +53,9 @@ class FakeMultiflowADWIN:
 
 class BrokenUpdateRiverADWIN(FakeRiverADWIN):
     def update(self, value):
-        raise RuntimeError("update state is broken")
+        if len(self.__class__.instances) > 1:
+            raise RuntimeError("update state is broken")
+        super().update(value)
 
 
 def fake_package(name):
@@ -98,7 +100,7 @@ class ADWINDetectorTests(unittest.TestCase):
         with self._fake_backends(river=True, multiflow=True):
             detector = ADWINDetector(delta=0.01, clock=7)
             self.assertEqual(detector.backend, "river")
-            self.assertEqual(len(FakeRiverADWIN.instances), 1)
+            self.assertEqual(len(FakeRiverADWIN.instances), 2)
             self.assertEqual(len(FakeMultiflowADWIN.instances), 0)
             self.assertFalse(detector.update(0.25))
             self.assertTrue(detector.update(1.0))
@@ -108,6 +110,7 @@ class ADWINDetectorTests(unittest.TestCase):
         self.assertEqual(detector.estimation, 0.625)
         self.assertEqual(detector.diagnostics(), {
             "backend": "river",
+            "backend_failures": [],
             "delta": 0.01,
             "clock": 7,
             "width": 2.0,
@@ -197,7 +200,7 @@ class ADWINDetectorTests(unittest.TestCase):
             detector.acknowledge_change()
 
             self.assertFalse(detector.drift_detected)
-            self.assertFalse(FakeRiverADWIN.instances[0].drift_detected)
+            self.assertFalse(detector._detector.drift_detected)
             self.assertEqual(detector.width, width)
             self.assertEqual(detector.estimation, estimate)
 
@@ -222,10 +225,14 @@ class ADWINDetectorTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "observations"):
                         detector.update(value)
 
-    def test_missing_backends_raise_an_actionable_import_error(self):
+    def test_missing_backends_use_the_dependency_free_implementation(self):
         with self._fake_backends(river=False, multiflow=False):
-            with self.assertRaisesRegex(ImportError, "install.*river"):
-                ADWINDetector()
+            detector = ADWINDetector(delta=0.1, clock=1)
+
+        self.assertEqual(detector.backend, "pure-python")
+        self.assertEqual(len(detector.backend_failures), 2)
+        self.assertFalse(detector.update(0.0))
+        self.assertEqual(detector.width, 1.0)
 
     def test_both_backend_failures_are_reported(self):
         def import_backend(name):
@@ -235,14 +242,13 @@ class ADWINDetectorTests(unittest.TestCase):
 
         with mock.patch("dyned_adwin.importlib.import_module",
                         side_effect=import_backend):
-            with self.assertRaises(ImportError) as raised:
-                ADWINDetector()
+            detector = ADWINDetector()
 
-        message = str(raised.exception)
+        self.assertEqual(detector.backend, "pure-python")
+        message = "; ".join(detector.backend_failures)
         self.assertIn("River failed with ValueError", message)
         self.assertIn("numpy.dtype size changed", message)
         self.assertIn("scikit-multiflow failed with ModuleNotFoundError", message)
-        self.assertIsInstance(raised.exception.__cause__, ModuleNotFoundError)
 
     def test_selected_backend_update_errors_are_not_hidden(self):
         river_package = fake_package("river")
@@ -258,6 +264,54 @@ class ADWINDetectorTests(unittest.TestCase):
                 detector.update(0.5)
 
         self.assertEqual(len(FakeMultiflowADWIN.instances), 0)
+
+    def test_pure_python_adwin_matches_clear_shift_behavior(self):
+        with self._fake_backends(river=False, multiflow=False):
+            detector = ADWINDetector(delta=0.1, clock=1)
+
+        first_alarm = None
+        for sample_index, value in enumerate(
+            [0.0] * 64 + [1.0] * 128, start=1
+        ):
+            if detector.update(value):
+                first_alarm = sample_index
+                break
+
+        self.assertEqual(first_alarm, 74)
+        self.assertEqual(detector.width, 66.0)
+        self.assertAlmostEqual(detector.estimation, 10.0 / 66.0)
+
+    def test_pure_python_adwin_is_bounded_and_stable_on_a_constant_stream(self):
+        with self._fake_backends(river=False, multiflow=False):
+            detector = ADWINDetector(delta=0.002, clock=32)
+        for _ in range(10000):
+            self.assertFalse(detector.update(0.25))
+
+        self.assertEqual(detector.width, 10000.0)
+        self.assertAlmostEqual(detector.estimation, 0.25)
+        levels = math.ceil(math.log(detector.width, 2)) + 1
+        self.assertLessEqual(
+            detector._detector.bucket_count,
+            detector._detector.max_buckets * levels,
+        )
+
+    def test_pure_python_alarm_acknowledgement_retains_the_cut_window(self):
+        with self._fake_backends(river=False, multiflow=False):
+            detector = ADWINDetector(delta=0.1, clock=1)
+        for value in [0.0] * 64 + [1.0] * 128:
+            if detector.update(value):
+                break
+        detector.acknowledge_change()
+        detector.update(1.0)
+        self.assertGreater(detector.width, 1.0)
+
+        with self._fake_backends(river=False, multiflow=False):
+            reset_detector = ADWINDetector(delta=0.1, clock=1)
+        for value in [0.0] * 64 + [1.0] * 128:
+            if reset_detector.update(value):
+                break
+        reset_detector.update(1.0)
+        self.assertEqual(reset_detector.width, 1.0)
 
     def test_resource_failures_are_not_masked_by_backend_fallback(self):
         attempted = []

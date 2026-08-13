@@ -682,16 +682,22 @@ class TwoStageMLDynED:
         partition_diagnostics = self.partition_manager.diagnostics
         adwin = self._adwin_detector
         adwin_backend = None
+        adwin_backend_failures = []
         adwin_width = 0
         adwin_estimation = 0.0
         if adwin is not None:
             backend = getattr(adwin, "backend", adwin.__class__.__name__)
             adwin_backend = backend() if callable(backend) else backend
+            failures = getattr(adwin, "backend_failures", ())
+            adwin_backend_failures = list(
+                failures() if callable(failures) else failures
+            )
             adwin_width = int(self._call_adwin("width", 0))
             adwin_estimation = float(self._call_adwin("estimation", 0.0))
         adwin_diagnostics = {
             "enabled": bool(self.config.enable_adwin),
             "backend": adwin_backend,
+            "backend_failures": adwin_backend_failures,
             "signal": "prequential_hamming_loss",
             "delta": float(self.config.adwin_delta),
             "clock": int(self.config.adwin_clock),

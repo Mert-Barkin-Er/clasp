@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -506,6 +507,47 @@ class TwoStageFacadeTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 with self.assertRaises(ValueError):
                     TwoStageMLDynED(2, config=small_config(**overrides))
+
+    def test_dependency_free_adwin_triggers_full_model_retraining(self):
+        def unavailable(name):
+            raise ModuleNotFoundError(name)
+
+        config = small_config(
+            partition_mode="flat",
+            enable_global_trigger=False,
+            enable_cohesion_trigger=False,
+            adwin_delta=0.1,
+            adwin_clock=1,
+            adwin_retrain_window_size=128,
+        )
+        with mock.patch(
+            "dyned_adwin.importlib.import_module", side_effect=unavailable
+        ):
+            model = TwoStageMLDynED(2, config=config)
+            for sample_index in range(64):
+                features = [float(sample_index % 2)]
+                trace = model.predict_detailed(features)
+                trace.prediction[:] = [0, 0]
+                model.learn_one(
+                    features, [0, 0], prediction_trace=trace,
+                    record_metrics=False,
+                )
+            for sample_index in range(128):
+                features = [float(sample_index % 2)]
+                trace = model.predict_detailed(features)
+                trace.prediction[:] = [1, 1]
+                model.learn_one(
+                    features, [0, 0], prediction_trace=trace,
+                    record_metrics=False,
+                )
+                if model.adwin_drift_count:
+                    break
+
+        adwin = model.diagnostics()["adwin"]
+        self.assertEqual(adwin["backend"], "pure-python")
+        self.assertEqual(adwin["drifts"], 1)
+        self.assertEqual(adwin["last_drift_sample"], 74)
+        self.assertEqual(adwin["last_replay_size"], 66)
 
 
 if __name__ == "__main__":

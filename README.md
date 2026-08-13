@@ -15,9 +15,14 @@ micro-cluster matching.
 
 ## Installation and ADWIN check
 
-River's ADWIN implementation includes a compiled extension. NumPy and River
-must therefore be installed for the same Python interpreter and platform. Run
-this quick check before starting a long multi-dataset experiment:
+ML-DynED includes a dependency-free ADWIN2 backend. It first tries River, then
+legacy scikit-multiflow, and finally selects the bundled `pure-python` backend.
+Therefore an optional compiled-package failure no longer disables drift
+detection or retraining.
+
+River's implementation is faster but includes a compiled extension. NumPy and
+River must be installed for the same Python interpreter and platform. You can
+check an optional River installation with:
 
 ```text
 python -c "import numpy, river; from river.drift import ADWIN; d=ADWIN(); d.update(0.0); print(numpy.__version__, river.__version__, d.width)"
@@ -33,11 +38,10 @@ conda activate mldyned-adwin
 ```
 
 The checked-in `environment.yaml` is a legacy Linux/Python 3.8 export and
-should not be used as a cross-platform lock file on macOS. At startup ML-DynED
-prefers River, but now also tries the legacy scikit-multiflow backend if River
-is installed but cannot initialize. If neither backend works, the error lists
-both causes. `--disable-adwin` can temporarily bypass detection while repairing
-the environment, but it also disables ADWIN-driven retraining.
+should not be used as a cross-platform lock file on macOS. A broken River
+installation may still be repaired for performance, but ML-DynED will run with
+`ADWIN backend: pure-python` in the meantime. `--disable-adwin` explicitly
+disables both detection and drift-driven retraining.
 
 ## Adaptive label-partition model
 
@@ -98,7 +102,8 @@ ML-DynED then rebuilds the label clusters, cluster activators, binary label
 classifiers, feature scalers, gate, and decision calibration, and replays the
 surviving recent examples. The replay buffer is bounded (1,000 rows by
 default), so this remains a streaming operation. River is the preferred ADWIN
-backend; the legacy scikit-multiflow implementation is supported as a fallback.
+backend, scikit-multiflow is a legacy fallback, and the bundled logarithmic-
+memory Python implementation makes ADWIN available without either package.
 
 The default configuration uses:
 
