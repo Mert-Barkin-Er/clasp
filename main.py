@@ -97,7 +97,8 @@ def run_experiment(
           f"Micro-F1: {metric_values['micro_f1']:.4f}, "
           f"AP: {metric_values['average_precision']:.4f}, "
           f"Rank Loss: {metric_values['ranking_loss']:.4f}, "
-          f"Drifts: {model.drift_count}")
+          f"Structural Drifts: {model.drift_count}, "
+          f"ADWIN Drifts: {model.adwin_drift_count}")
 
     result = {
         'dataset': dataset_name,
@@ -158,6 +159,13 @@ def run_experiment(
         'activation_scaler_floor': model.config.activation_scaler_floor,
         'decision_mode': model.config.decision_mode,
         'final_top_h': diagnostics['decision']['top_h']['h'],
+        'adwin_enabled': model.config.enable_adwin,
+        'adwin_delta': model.config.adwin_delta,
+        'adwin_clock': model.config.adwin_clock,
+        'adwin_retrain_window_size': model.config.adwin_retrain_window_size,
+        'adwin_deterioration_only': (
+            model.config.adwin_deterioration_only
+        ),
     }
     result.update(metric_values)
     result.update(compact_model_diagnostics(model))
@@ -220,18 +228,23 @@ def main():
     print("\n" + "=" * 100)
     print("SUMMARY OF RESULTS")
     print("=" * 100)
-    print(f"{'Dataset':<15} {'Exact Match':>12} {'Hamming Loss':>13} {'Micro-F1':>10} {'Macro-F1':>10} {'Drifts':>8}")
+    print(
+        f"{'Dataset':<15} {'Exact Match':>12} {'Hamming Loss':>13} "
+        f"{'Micro-F1':>10} {'Macro-F1':>10} {'Struct':>8} {'ADWIN':>8}"
+    )
     print("-" * 100)
     for _, row in results_df.iterrows():
         print(f"{row['dataset']:<15} {row['exact_match_accuracy']*100:>11.2f}% {row['hamming_loss']:>13.4f} "
               f"{row['micro_f1']:>10.4f} {row['macro_f1']:>10.4f} "
-              f"{row['structural_drift_count']:>8}")
+              f"{row['structural_drift_count']:>8} "
+              f"{row['adwin_drift_count']:>8}")
     print("-" * 100)
     
     print(f"{'AVERAGE':<15} {results_df['exact_match_accuracy'].mean()*100:>11.2f}% "
           f"{results_df['hamming_loss'].mean():>13.4f} "
           f"{results_df['micro_f1'].mean():>10.4f} {results_df['macro_f1'].mean():>10.4f} "
-          f"{results_df['structural_drift_count'].mean():>8.1f}")
+          f"{results_df['structural_drift_count'].mean():>8.1f} "
+          f"{results_df['adwin_drift_count'].mean():>8.1f}")
     print("=" * 100)
 
 

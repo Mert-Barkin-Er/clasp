@@ -43,6 +43,10 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
             "--stage2-scaler-decay", "0.002",
             "--stage2-scaler-floor", "0.02",
             "--stage2-scaler-clip", "7.5",
+            "--adwin-delta", "0.003",
+            "--adwin-clock", "16",
+            "--adwin-retrain-window-size", "750",
+            "--adwin-two-sided",
         ])
         self.assertEqual(args.activation_learning_rate, 0.07)
         self.assertEqual(args.activation_l2, 0.003)
@@ -57,6 +61,12 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(args.stage2_scaler_decay, 0.002)
         self.assertEqual(args.stage2_scaler_floor, 0.02)
         self.assertEqual(args.stage2_scaler_clip, 7.5)
+        self.assertFalse(args.disable_adwin)
+        self.assertEqual(args.adwin_delta, 0.003)
+        self.assertEqual(args.adwin_clock, 16)
+        self.assertEqual(args.adwin_retrain_window_size, 750)
+        self.assertTrue(args.adwin_two_sided)
+        self.assertTrue(parse_args(["--disable-adwin"]).disable_adwin)
         for removed_attribute in (
             "feature_scaler_decay", "feature_mode", "microcluster_radius",
         ):
@@ -165,6 +175,13 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
         self.assertEqual(result["training_fraction_of_flat"], 0.75)
         self.assertIn("partition_change_count", result)
         self.assertIn("scoring_fraction_of_flat", result)
+        self.assertTrue(result["adwin_enabled"])
+        self.assertEqual(result["adwin_drift_count"], 0)
+        self.assertEqual(result["adwin_retrain_count"], 0)
+        self.assertIn(
+            "adwin-d0.002-clock32-window1000-worse-only",
+            result["variant"],
+        )
         self.assertEqual(result["injected_drift_sample"], 2)
         self.assertIn("trigger_time_to_fire_after_drift", result)
 
@@ -281,6 +298,10 @@ class RealDataRunnerRegressionTests(unittest.TestCase):
                 gate_margin=0,
                 stage_coupling_gamma=0.8,
             )),
+        )
+        self.assertIn(
+            "adwin-off",
+            experiment_variant(TwoStageConfig(enable_adwin=False)),
         )
 
     def test_friedman_nemenyi_reports_significant_rank_separation(self):

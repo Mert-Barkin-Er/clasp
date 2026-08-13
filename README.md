@@ -66,6 +66,14 @@ re-partitioning. Exact cluster activators are preserved, changed activation
 targets are reset, and affected binary label models enter a short migration
 adaptation period.
 
+ADWIN separately monitors the prequential Hamming loss. When it detects a
+performance deterioration, the adaptive window discards stale observations;
+ML-DynED then rebuilds the label clusters, cluster activators, binary label
+classifiers, feature scalers, gate, and decision calibration, and replays the
+surviving recent examples. The replay buffer is bounded (1,000 rows by
+default), so this remains a streaming operation. River is the preferred ADWIN
+backend; the legacy scikit-multiflow implementation is supported as a fallback.
+
 The default configuration uses:
 
 - online logistic cluster activators with learning rate `0.05`, zero L2, and
@@ -78,6 +86,8 @@ The default configuration uses:
 - activation threshold `0.05`, activation margin `1`, and coupling exponent
   `1.0`;
 - adaptive per-label threshold decisions.
+- ADWIN with delta `0.002`, checks every `32` rows, and a maximum retraining
+  window of `1000` rows.
 
 Diagnostics report the current label partition, trigger armed/disarmed state,
 partition changes, labels scored and trained, and separate
@@ -132,6 +142,12 @@ python main_realdata.py --decision top-h
 
 # optional periodic safety re-clustering
 python main_realdata.py --forced-recluster-interval 10000
+
+# tune or disable ADWIN-driven full retraining
+python main_realdata.py --adwin-delta 0.001 --adwin-clock 16 --adwin-retrain-window-size 2000
+# optionally respond to error decreases as well as increases
+python main_realdata.py --adwin-two-sided
+python main_realdata.py --disable-adwin
 ```
 
 The flat partition bypasses cluster selection and is the exact full-BR

@@ -522,6 +522,89 @@ class LabelClusterManager:
         self._next_cluster_id += 1
         return cluster_id
 
+    def reset_for_drift(self) -> None:
+        """Discard learned affinities while preserving lifetime diagnostics.
+
+        ADWIN-driven model retraining replays only examples retained by its
+        adaptive window.  The replay must not mix those examples with label
+        co-occurrences or trigger baselines from the discarded concept.  This
+        method therefore restores the manager's learning state to the same
+        flat starting point used at construction, while keeping event counts,
+        trigger histories, watches, warnings, and monotonically increasing
+        cluster IDs intact.
+        """
+
+        self.cooccurrence = LazyDecayedCooccurrence(
+            n_labels=self.n_labels, decay_rate=self.config.decay_rate
+        )
+        self._global = self._new_trigger(
+            self.config.global_min_effective_samples
+        )
+        self._last_sample_index = None
+        self._first_sample_index = None
+        self._last_full_recluster = None
+
+        self._warmup = bool(self.config.start_in_warmup)
+        self._nursery_labels = (
+            set(range(self.n_labels)) if self._warmup else set()
+        )
+        self._nursery_ready = set()
+
+        cluster_id = self._allocate_cluster_id()
+        flat = tuple(range(self.n_labels))
+        self._clusters = {cluster_id: flat}
+        self._label_to_cluster = self._build_label_map(self._clusters)
+        self._cohesion = {}
+        if len(flat) >= 2:
+            self._cohesion[cluster_id] = self._new_trigger(
+                self.config.cluster_min_effective_samples
+            )
+
+    def retrain_from_window(
+        self, observations: Iterable[Tuple[Iterable[int], int]]
+    ) -> Optional[PartitionChangeEvent]:
+        """Rebuild label affinities and one final partition from a window.
+
+        The retained observations are ingested without running online drift
+        triggers on replayed history.  This avoids counting internal replay
+        transitions as fresh structural alarms.  Adaptive and frozen modes
+        finish with one clustering pass; flat mode intentionally keeps its
+        single-cluster ablation invariant.
+        """
+
+        self.reset_for_drift()
+        last_sample_index: Optional[int] = None
+        for y, sample_index in observations:
+            sample_index = int(sample_index)
+            if (
+                last_sample_index is not None
+                and sample_index <= last_sample_index
+            ):
+                raise ValueError(
+                    "window sample indices must strictly increase"
+                )
+            labels = self._normalize_labels(y)
+            if self._first_sample_index is None:
+                self._first_sample_index = sample_index
+            self.cooccurrence.update(labels, sample_index)
+            if self._warmup:
+                self._nursery_labels.difference_update(labels)
+            self._last_sample_index = sample_index
+            last_sample_index = sample_index
+
+        if last_sample_index is None:
+            return None
+        if self.config.freeze_after_warmup and not self.config.start_in_warmup:
+            return None
+
+        self._warmup = False
+        return self._full_recluster(
+            sample_index=last_sample_index,
+            reason="adwin_retrain",
+            reset_on_no_change=False,
+            record_event=False,
+        )
+
     @property
     def partition(self) -> Tuple[Tuple[int, ...], ...]:
         return tuple(labels for _, labels in self._partition_snapshot(self._clusters))
@@ -745,13 +828,15 @@ class LabelClusterManager:
         sample_index: int,
         reason: str,
         reset_on_no_change: bool,
+        record_event: bool = True,
     ) -> Optional[PartitionChangeEvent]:
         parts, backend = self._cluster_members(tuple(range(self.n_labels)))
         self._nursery_labels.difference_update(self._nursery_ready)
         self._nursery_ready.clear()
         self._last_full_recluster = sample_index
         if self._same_unidentified_partition(parts):
-            self._increment_count(self._noop_recluster_counts, reason)
+            if record_event:
+                self._increment_count(self._noop_recluster_counts, reason)
             if reset_on_no_change:
                 self._global.reset(sample_index)
             return None
@@ -760,6 +845,7 @@ class LabelClusterManager:
             sample_index=sample_index,
             reason=reason,
             backend=backend,
+            record_event=record_event,
         )
 
     def _local_split(
@@ -901,6 +987,7 @@ class LabelClusterManager:
         sample_index: int,
         reason: str,
         backend: str,
+        record_event: bool = True,
     ) -> PartitionChangeEvent:
         normalized = self._normalize_parts(new_parts)
         old_clusters = dict(self._clusters)
@@ -995,7 +1082,8 @@ class LabelClusterManager:
             affected_cluster_ids=affected,
             clustering_backend=backend,
         )
-        self._event_counts[reason] = self._event_counts.get(reason, 0) + 1
+        if record_event:
+            self._event_counts[reason] = self._event_counts.get(reason, 0) + 1
         return event
 
     def _normalize_parts(

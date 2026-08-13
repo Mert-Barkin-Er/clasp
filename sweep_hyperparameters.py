@@ -26,7 +26,7 @@ from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from main_realdata import run_experiment_realdata
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
 DEFAULT_DATASETS = ("Emotions", "Yeast", "Enron", "Scene")
@@ -67,6 +67,10 @@ SUMMARY_METRICS = (
     "training_fraction_of_flat",
     "partition_change_count",
     "structural_drift_count",
+    "adwin_drift_count",
+    "adwin_retrain_count",
+    "adwin_cluster_partition_change_count",
+    "adwin_replayed_samples",
     "trigger_fire_total",
     "trigger_warning_count",
     "global_trigger_disarmed_samples_final",

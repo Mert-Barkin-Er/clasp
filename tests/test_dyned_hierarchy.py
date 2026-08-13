@@ -23,6 +23,34 @@ def small_config(**overrides):
     return TwoStageConfig(**values)
 
 
+class ScriptedADWIN:
+    backend = "scripted"
+
+    def __init__(self, fire_at=None, retained_width=1,
+                 alarm_estimation=1.0):
+        self.fire_at = fire_at
+        self.retained_width = retained_width
+        self.alarm_estimation = alarm_estimation
+        self.values = []
+        self.width = 0
+        self.estimation = 0.0
+        self.acknowledged = False
+
+    def update(self, value):
+        self.values.append(float(value))
+        self.width = min(len(self.values), self.retained_width)
+        if self.fire_at is not None and len(self.values) == self.fire_at:
+            self.estimation = self.alarm_estimation
+            return True
+        return False
+
+    def fresh(self):
+        return ScriptedADWIN(retained_width=self.retained_width)
+
+    def acknowledge_change(self):
+        self.acknowledged = True
+
+
 class ScoreThresholdOptimizerTests(unittest.TestCase):
     def test_nonfinite_configuration_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -294,6 +322,190 @@ class TwoStageFacadeTests(unittest.TestCase):
             model.learn_one([0.0], [0, 2, 0])
         with self.assertRaises(ValueError):
             model.learn_one([0.0], [0, np.nan, 0])
+
+    def test_adwin_observes_prequential_hamming_loss_once(self):
+        model = TwoStageMLDynED(4, config=small_config())
+        detector = ScriptedADWIN(retained_width=10)
+        model._adwin_detector = detector
+
+        first = model.predict_detailed([0.0])
+        second = model.predict_detailed([0.0])
+        np.testing.assert_array_equal(first.prediction, second.prediction)
+        first.prediction[:] = [1, 0, 1, 0]
+        model.learn_one(
+            [0.0], [1, 1, 0, 0], prediction_trace=first,
+            record_metrics=False,
+        )
+
+        self.assertEqual(detector.values, [0.5])
+        self.assertEqual(model.samples_seen, 1)
+        self.assertEqual(
+            model.diagnostics()["error_decomposition"]["prequential_samples"],
+            0,
+        )
+
+    def test_adwin_rebuilds_and_retrains_classifiers_and_clusters(self):
+        config = small_config(
+            enable_global_trigger=False,
+            enable_cohesion_trigger=False,
+            adwin_retrain_window_size=8,
+        )
+        model = TwoStageMLDynED(4, config=config)
+        initial_regime = ([1, 1, 0, 0], [0, 0, 1, 1]) * 2
+        for index, labels in enumerate(initial_regime):
+            model.learn_one([float(index % 2)], labels)
+        self.assertEqual(model.partition, ((0, 1), (2, 3)))
+
+        old_model = model.model
+        old_activation_models = tuple(old_model.activation.models)
+        old_label_models = tuple(old_model.stage2.models)
+        old_activation_scaler = old_model.activation.feature_scaler
+        old_stage2_scaler = old_model.stage2.feature_scaler
+        old_version = model.partition_version
+        old_partition_changes = model.partition_change_count
+
+        detector = ScriptedADWIN(fire_at=8, retained_width=8)
+        model._adwin_detector = detector
+        new_regime = ([1, 0, 1, 0], [0, 1, 0, 1]) * 4
+        for offset, labels in enumerate(new_regime, start=4):
+            model.learn_one([float(offset % 2)], labels)
+
+        self.assertEqual(len(detector.values), 8)
+        self.assertIsNot(model.model, old_model)
+        self.assertTrue(all(
+            learner not in old_activation_models
+            for learner in model.model.activation.models
+        ))
+        self.assertTrue(all(
+            learner not in old_label_models
+            for learner in model.model.stage2.models
+        ))
+        self.assertIsNot(
+            model.model.activation.feature_scaler, old_activation_scaler
+        )
+        self.assertIsNot(model.model.stage2.feature_scaler, old_stage2_scaler)
+        self.assertEqual(model.partition, ((0, 2), (1, 3)))
+        self.assertEqual(model.model.partition, model.partition)
+        self.assertEqual(model.model.activation.partition, model.partition)
+        self.assertEqual(model.model.activation.n_training_samples, 8)
+        self.assertEqual(model.model.stage2.n_training_samples, 8)
+        self.assertGreater(model.partition_version, old_version)
+        self.assertEqual(
+            model.partition_change_count, old_partition_changes + 1
+        )
+        self.assertEqual(model.samples_seen, 12)
+
+        diagnostics = model.diagnostics()
+        adwin = diagnostics["adwin"]
+        self.assertEqual(adwin["drifts"], 1)
+        self.assertEqual(adwin["retrains"], 1)
+        self.assertEqual(adwin["classifier_retrains"], 1)
+        self.assertEqual(adwin["cluster_retrains"], 1)
+        self.assertEqual(adwin["cluster_partition_changes"], 1)
+        self.assertEqual(adwin["last_drift_sample"], 12)
+        self.assertEqual(adwin["last_replay_size"], 8)
+        self.assertEqual(adwin["replayed_samples"], 8)
+        self.assertEqual(adwin["replayed_activators_scored"], 16)
+        self.assertGreaterEqual(adwin["replayed_labels_scored"], 0)
+        self.assertEqual(
+            diagnostics["compute"]["adwin_replayed_activators_scored"],
+            16,
+        )
+        self.assertEqual(adwin["replay_buffer_size"], 8)
+        self.assertEqual(adwin["event_history"][0]["new_partition"], [
+            [0, 2], [1, 3],
+        ])
+        self.assertTrue(
+            adwin["event_history"][0]["partition_changed"]
+        )
+        json.dumps(diagnostics, allow_nan=False)
+
+        # The first row after retraining is scored against the rebuilt state,
+        # and a stale pre-drift trace cannot be reused accidentally.
+        next_trace = model.predict_detailed([0.0])
+        self.assertEqual(next_trace.partition_version, model.partition_version)
+        model.learn_one(
+            [0.0], [1, 0, 1, 0], prediction_trace=next_trace
+        )
+        self.assertEqual(model.samples_seen, 13)
+
+    def test_adwin_partition_counts_compare_pre_drift_to_final_state(self):
+        config = small_config(
+            enable_global_trigger=False,
+            enable_cohesion_trigger=False,
+            adwin_retrain_window_size=4,
+        )
+
+        def trained_model():
+            current = TwoStageMLDynED(4, config=config)
+            for labels in ([1, 1, 0, 0], [0, 0, 1, 1]) * 2:
+                current.learn_one([0.0], labels)
+            self.assertEqual(current.partition, ((0, 1), (2, 3)))
+            return current
+
+        unchanged = trained_model()
+        initial_count = unchanged.partition_change_count
+        unchanged._adwin_detector = ScriptedADWIN(
+            fire_at=4, retained_width=4
+        )
+        for labels in ([1, 1, 0, 0], [0, 0, 1, 1]) * 2:
+            unchanged.learn_one([0.0], labels)
+        self.assertEqual(unchanged.partition, ((0, 1), (2, 3)))
+        self.assertEqual(unchanged.partition_change_count, initial_count)
+        self.assertEqual(
+            unchanged.diagnostics()["adwin"]["cluster_partition_changes"],
+            0,
+        )
+
+        changed = trained_model()
+        initial_count = changed.partition_change_count
+        changed._adwin_detector = ScriptedADWIN(
+            fire_at=4, retained_width=4
+        )
+        for _ in range(4):
+            changed.learn_one([0.0], [1, 1, 1, 1])
+        self.assertEqual(changed.partition, ((0, 1, 2, 3),))
+        self.assertEqual(changed.partition_change_count, initial_count + 1)
+        self.assertEqual(
+            changed.diagnostics()["adwin"]["cluster_partition_changes"],
+            1,
+        )
+        self.assertTrue(changed._same_partition_groups(
+            ((0, 1), (2, 3)), ((3, 2), (1, 0))
+        ))
+
+    def test_adwin_keeps_improved_window_without_retraining_by_default(self):
+        model = TwoStageMLDynED(2, config=small_config())
+        detector = ScriptedADWIN(
+            fire_at=1, retained_width=1, alarm_estimation=0.0
+        )
+        detector.estimation = 1.0
+        detector.width = 4
+        model._adwin_detector = detector
+        old_model = model.model
+
+        trace = model.predict_detailed([0.0])
+        trace.prediction[:] = [1, 1]
+        model.learn_one([0.0], [0, 0], prediction_trace=trace)
+
+        self.assertIs(model.model, old_model)
+        self.assertTrue(detector.acknowledged)
+        self.assertEqual(model.samples_seen, 1)
+        self.assertEqual(model.diagnostics()["adwin"]["raw_detections"], 1)
+        self.assertEqual(model.adwin_drift_count, 0)
+
+    def test_adwin_configuration_is_validated(self):
+        for overrides in (
+            {"adwin_delta": 0.0},
+            {"adwin_delta": 1.0},
+            {"adwin_delta": np.nan},
+            {"adwin_clock": 0},
+            {"adwin_clock": 1.5},
+            {"adwin_retrain_window_size": 0},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    TwoStageMLDynED(2, config=small_config(**overrides))
 
 
 if __name__ == "__main__":

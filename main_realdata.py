@@ -80,15 +80,28 @@ def experiment_variant(config):
         config.stage2_scaler_floor,
         config.stage2_scaler_clip,
     )
+    adwin = (
+        "adwin-d%g-clock%d-window%d-%s" % (
+            config.adwin_delta,
+            config.adwin_clock,
+            config.adwin_retrain_window_size,
+            (
+                "worse-only" if config.adwin_deterioration_only
+                else "two-sided"
+            ),
+        )
+        if config.enable_adwin else "adwin-off"
+    )
     return (
         "no-feature-clusters_%s_logistic-activation-threshold-%g-margin-%d_"
-        "gamma-%g_%s_activator-lr%g-l2%g-%s_stage2-%s"
+        "gamma-%g_%s_%s_activator-lr%g-l2%g-%s_stage2-%s"
     ) % (
         partition,
         config.gate_threshold,
         config.gate_margin,
         config.stage_coupling_gamma,
         decision,
+        adwin,
         config.activation_learning_rate,
         config.activation_l2,
         activation_mode,
@@ -149,7 +162,7 @@ def run_experiment_realdata(
     print("   Processed samples: %d" % n_total)
     print(
         "   Subset Acc: %.2f%%, Hamming Score: %.4f, Ex-F1: %.4f, "
-        "Micro-F1: %.4f, AP: %.4f, Rank Loss: %.4f"
+        "Micro-F1: %.4f, AP: %.4f, Rank Loss: %.4f, ADWIN Drifts: %d"
         % (
             metrics["subset_accuracy"] * 100.0,
             metrics["hamming_score"],
@@ -157,6 +170,7 @@ def run_experiment_realdata(
             metrics["micro_f1"],
             metrics["average_precision"],
             metrics["ranking_loss"],
+            model.adwin_drift_count,
         )
     )
 
@@ -235,6 +249,15 @@ def run_experiment_realdata(
             "optimization_attempts"
         ],
         "threshold_successful_updates": thresholds["successful_updates"],
+        "adwin_enabled": model.config.enable_adwin,
+        "adwin_delta": model.config.adwin_delta,
+        "adwin_clock": model.config.adwin_clock,
+        "adwin_retrain_window_size": (
+            model.config.adwin_retrain_window_size
+        ),
+        "adwin_deterioration_only": (
+            model.config.adwin_deterioration_only
+        ),
     })
     result.update(compact_model_diagnostics(
         model, injected_drift_sample=injected_drift_sample
@@ -318,6 +341,29 @@ def parse_args(argv=None):
     parser.add_argument("--disable-cohesion-trigger", action="store_true")
     parser.add_argument("--forced-recluster-interval", type=int, default=None)
     parser.add_argument(
+        "--disable-adwin", action="store_true",
+        help="Disable ADWIN performance-drift detection and model retraining.",
+    )
+    parser.add_argument(
+        "--adwin-delta", type=float, default=0.002,
+        help="ADWIN confidence delta; smaller values are less sensitive.",
+    )
+    parser.add_argument(
+        "--adwin-clock", type=int, default=32,
+        help="Number of examples between ADWIN change checks.",
+    )
+    parser.add_argument(
+        "--adwin-retrain-window-size", type=int, default=1000,
+        help="Maximum recent examples retained for full drift retraining.",
+    )
+    parser.add_argument(
+        "--adwin-two-sided", action="store_true",
+        help=(
+            "Retrain for both error increases and decreases; by default only "
+            "performance deterioration triggers a destructive rebuild."
+        ),
+    )
+    parser.add_argument(
         "--injected-drift-sample", type=int, default=None,
         help="Optional known drift index for trigger time-to-fire reporting.",
     )
@@ -385,6 +431,11 @@ def main(argv=None):
         enable_global_trigger=not args.disable_global_trigger,
         enable_cohesion_trigger=not args.disable_cohesion_trigger,
         forced_recluster_interval=args.forced_recluster_interval,
+        enable_adwin=not args.disable_adwin,
+        adwin_delta=args.adwin_delta,
+        adwin_clock=args.adwin_clock,
+        adwin_retrain_window_size=args.adwin_retrain_window_size,
+        adwin_deterioration_only=not args.adwin_two_sided,
         random_state=42,
     )
     print("\nVariant: %s" % experiment_variant(config))
@@ -461,19 +512,25 @@ def main(argv=None):
     print("\n" + "=" * 140)
     print("SUMMARY OF RESULTS")
     print("=" * 140)
-    print(f"{'Dataset':<15} {'S.Acc':>8} {'H.Sco':>8} {'Ex.Acc':>8} {'Ex.Pre':>8} {'Ex.Rec':>8} {'Ex.F1':>8} {'Mi.F1':>8} {'Ma.F1':>8}")
+    print(
+        f"{'Dataset':<15} {'S.Acc':>8} {'H.Sco':>8} {'Ex.Acc':>8} "
+        f"{'Ex.Pre':>8} {'Ex.Rec':>8} {'Ex.F1':>8} {'Mi.F1':>8} "
+        f"{'Ma.F1':>8} {'ADWIN':>8}"
+    )
     print("-" * 140)
     for _, row in results_df.iterrows():
         print(f"{row['dataset']:<15} {row['subset_accuracy']:>8.4f} {row['hamming_score']:>8.4f} "
               f"{row['example_accuracy']:>8.4f} {row['example_precision']:>8.4f} "
               f"{row['example_recall']:>8.4f} {row['example_f1']:>8.4f} "
-              f"{row['micro_f1']:>8.4f} {row['macro_f1']:>8.4f}")
+              f"{row['micro_f1']:>8.4f} {row['macro_f1']:>8.4f} "
+              f"{row['adwin_drift_count']:>8}")
     print("-" * 140)
     
     print(f"{'AVERAGE':<15} {results_df['subset_accuracy'].mean():>8.4f} {results_df['hamming_score'].mean():>8.4f} "
           f"{results_df['example_accuracy'].mean():>8.4f} {results_df['example_precision'].mean():>8.4f} "
           f"{results_df['example_recall'].mean():>8.4f} {results_df['example_f1'].mean():>8.4f} "
-          f"{results_df['micro_f1'].mean():>8.4f} {results_df['macro_f1'].mean():>8.4f}")
+          f"{results_df['micro_f1'].mean():>8.4f} {results_df['macro_f1'].mean():>8.4f} "
+          f"{results_df['adwin_drift_count'].mean():>8.1f}")
     print("=" * 140)
 
 

@@ -258,6 +258,75 @@ class PartitionManagerTests(unittest.TestCase):
         )
         self.assertIn("balanced_repair", event.clustering_backend)
 
+    def test_drift_reset_discards_affinities_but_keeps_lifetime_history(self):
+        manager = LabelClusterManager(
+            4,
+            self.config(
+                global_min_effective_samples=2.0,
+                cluster_method="greedy_modularity",
+            ),
+        )
+        manager.watch_trigger_fires_from(2)
+        manager.update([1, 1, 0, 0], 1)
+        event = manager.update([1, 1, 0, 0], 2)
+        self.assertIsNotNone(event)
+        self.assertGreater(manager.cooccurrence.marginal_mass.sum(), 0.0)
+        event_counts = dict(manager.diagnostics["event_counts"])
+        watch_start = manager.diagnostics["trigger_watch"]["start_sample"]
+
+        manager.reset_for_drift()
+
+        self.assertEqual(manager.partition, ((0, 1, 2, 3),))
+        np.testing.assert_array_equal(
+            manager.cooccurrence.marginal_mass, np.zeros(4)
+        )
+        np.testing.assert_array_equal(
+            manager.cooccurrence.affinities, np.zeros((4, 4))
+        )
+        self.assertEqual(manager.diagnostics["event_counts"], event_counts)
+        self.assertEqual(
+            manager.diagnostics["trigger_watch"]["start_sample"],
+            watch_start,
+        )
+        self.assertTrue(manager.diagnostics["warmup"])
+        self.assertEqual(manager.diagnostics["nursery_labels"], (0, 1, 2, 3))
+        manager.update([0, 0, 1, 1], 10)
+
+    def test_retrain_from_window_builds_one_final_partition(self):
+        manager = LabelClusterManager(
+            4,
+            self.config(
+                global_min_effective_samples=1000.0,
+                enable_global_trigger=False,
+                enable_cohesion_trigger=False,
+            ),
+        )
+        observations = [
+            ([1, 0, 1, 0], sample_index)
+            if sample_index % 2 == 0
+            else ([0, 1, 0, 1], sample_index)
+            for sample_index in range(10, 18)
+        ]
+
+        event = manager.retrain_from_window(observations)
+
+        self.assertIsNotNone(event)
+        self.assertEqual(event.reason, "adwin_retrain")
+        self.assertEqual(manager.partition, ((0, 2), (1, 3)))
+        self.assertFalse(manager.diagnostics["warmup"])
+        self.assertEqual(manager.diagnostics["trigger_fire_counts"], {})
+        self.assertNotIn(
+            "adwin_retrain", manager.diagnostics["event_counts"]
+        )
+        self.assertEqual(manager.diagnostics["nursery_labels"], ())
+
+        flat = LabelClusterManager(
+            4,
+            self.config(start_in_warmup=False, freeze_after_warmup=True),
+        )
+        self.assertIsNone(flat.retrain_from_window(observations))
+        self.assertEqual(flat.partition, ((0, 1, 2, 3),))
+
     def test_binary_indicator_and_index_set_inputs(self):
         manager = LabelClusterManager(3, self.config())
         manager.update(np.array([1, 0, 1], dtype=np.int8), 0)
