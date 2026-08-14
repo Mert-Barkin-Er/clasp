@@ -43,7 +43,7 @@ def friedman_nemenyi(values, alpha=0.05):
     alpha = float(alpha)
     if not np.isfinite(alpha) or not 0.0 < alpha < 1.0:
         raise ValueError("alpha must lie strictly between 0 and 1")
-    frame = pd.DataFrame(values).apply(pd.to_numeric, errors="coerce")
+    frame = pd.DataFrame(values).apply(pd.to_numeric)
     complete = frame.dropna(axis=0, how="any")
     n_datasets, n_models = complete.shape
     if n_datasets < 2 or n_models < 3:
@@ -102,10 +102,11 @@ def friedman_nemenyi(values, alpha=0.05):
 
 
 def _results_file_sort_key(path):
-    parsed = _results_file_timestamp(path)
-    if parsed is not None:
-        return 1, parsed, os.path.getmtime(path), os.path.basename(path)
-    return 0, datetime.min, os.path.getmtime(path), os.path.basename(path)
+    return (
+        _results_file_timestamp(path),
+        os.path.getmtime(path),
+        os.path.basename(path),
+    )
 
 
 def _results_file_timestamp(path):
@@ -115,10 +116,7 @@ def _results_file_timestamp(path):
         if timestamp.startswith(prefix):
             timestamp = timestamp[len(prefix):]
             break
-    try:
-        return datetime.strptime(timestamp, '%Y%m%d_%H%M%S')
-    except ValueError:
-        return None
+    return datetime.strptime(timestamp, '%Y%m%d_%H%M%S')
 
 
 def latest_mldyned_results(search_dir=PROJECT_DIR):
@@ -162,8 +160,6 @@ def resolve_mldyned_results(mldyned_results=None):
 
 def default_output_dir_for_results(mldyned_results):
     parsed = _results_file_timestamp(mldyned_results)
-    if parsed is None:
-        parsed = datetime.now()
     base_dir = os.path.dirname(os.path.abspath(mldyned_results)) or PROJECT_DIR
     return os.path.join(base_dir, f'comparison_results_{parsed.strftime("%Y-%m-%d")}')
 
@@ -181,7 +177,7 @@ def load_sota(sota_file, sota_dir=SOTA_DIR):
     df = df.rename(columns={first_col: 'Dataset'})
     df = df[df['Dataset'] != 'Average']
     df = df.set_index('Dataset')
-    df = df.apply(pd.to_numeric, errors='coerce')
+    df = df.apply(pd.to_numeric)
     return df
 
 
@@ -229,7 +225,7 @@ def run_comparison(metric_key, mldyned_results=None, sota_dir=SOTA_DIR,
             )
         used_names.add(display_name)
         series = pd.to_numeric(
-            result_df.set_index('dataset')[mldyned_col], errors='coerce'
+            result_df.set_index('dataset')[mldyned_col]
         ).rename(display_name)
         frames.append(series)
 
@@ -237,8 +233,7 @@ def run_comparison(metric_key, mldyned_results=None, sota_dir=SOTA_DIR,
     comparison_df = comparison_df.dropna(axis=0, how='all')
     comparison_df = comparison_df.dropna(axis=1, how='all')
     if comparison_df.empty:
-        print(f"No metric values found for {metric_key}")
-        return
+        raise ValueError("No metric values found for %s" % metric_key)
 
     metric_values = comparison_df.copy()
     if higher_is_better:
@@ -340,8 +335,7 @@ def compare_rankings(folder_old, folder_new):
 
     common_metrics = sorted(set(rankings_old) & set(rankings_new))
     if not common_metrics:
-        print("No common metrics found between the two folders.")
-        return
+        raise ValueError("No common metrics found between the two folders.")
 
     print(f"\nComparing: {folder_old}  vs  {folder_new}")
     print(f"Common metrics: {len(common_metrics)}\n")
@@ -428,14 +422,14 @@ def compare_rankings(folder_old, folder_new):
         print(f"\n  Improved: {improved}  |  Worsened: {worsened}  |  Same: {same}")
 
 
-def _valid_dir(path):
+def _require_dir(path):
     if path is None:
-        print("Error: --old-dir is required when comparing ranking folders")
-        return False
-    if os.path.isdir(path):
-        return True
-    print(f"Error: '{path}' is not a directory")
-    return False
+        raise ValueError(
+            "--old-dir is required when comparing ranking folders"
+        )
+    if not os.path.isdir(path):
+        raise FileNotFoundError("Not a directory: %s" % path)
+    return path
 
 
 def parse_args():
@@ -492,11 +486,7 @@ def main():
 
     if args.mode in ('compare', 'both'):
         new_dir = args.new_dir or output_dir
-
-        if not (_valid_dir(args.old_dir) and _valid_dir(new_dir)):
-            return
-
-        compare_rankings(args.old_dir, new_dir)
+        compare_rankings(_require_dir(args.old_dir), _require_dir(new_dir))
 
 
 if __name__ == '__main__':

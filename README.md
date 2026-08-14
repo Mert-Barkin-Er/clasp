@@ -4,10 +4,9 @@ This repository contains a prequential multi-label stream classifier:
 
 - `TwoStageMLDynED` is the adaptive label-partition architecture used by the
   experiment runners. NetworkX Louvain clustering maintains decayed
-  label-affinity groups when available (with the existing deterministic
-  greedy-modularity fallback), one online logistic model predicts the
-  activation of each label cluster, and binary-relevance models are evaluated
-  and trained only in the relevant clusters.
+  label-affinity groups, one online logistic model predicts the activation of
+  each label cluster, and binary-relevance models are evaluated and trained
+  only in the relevant clusters.
 
 The active `TwoStageMLDynED` design has no feature micro-clusters. Cluster
 activation is learned directly by online logistic models rather than nearest
@@ -15,14 +14,9 @@ micro-cluster matching.
 
 ## Installation and ADWIN check
 
-ML-DynED includes a dependency-free ADWIN2 backend. It first tries River, then
-legacy scikit-multiflow, and finally selects the bundled `pure-python` backend.
-Therefore an optional compiled-package failure no longer disables drift
-detection or retraining.
-
-River's implementation is faster but includes a compiled extension. NumPy and
-River must be installed for the same Python interpreter and platform. You can
-check an optional River installation with:
+ML-DynED uses River's ADWIN implementation directly. NumPy and River must be
+installed for the same Python interpreter and platform. You can check the
+installation with:
 
 ```text
 python -c "import numpy, river; from river.drift import ADWIN; d=ADWIN(); d.update(0.0); print(numpy.__version__, river.__version__, d.width)"
@@ -38,10 +32,8 @@ conda activate mldyned-adwin
 ```
 
 The checked-in `environment.yaml` is a legacy Linux/Python 3.8 export and
-should not be used as a cross-platform lock file on macOS. A broken River
-installation may still be repaired for performance, but ML-DynED will run with
-`ADWIN backend: pure-python` in the meantime. `--disable-adwin` explicitly
-disables both detection and drift-driven retraining.
+should not be used as a cross-platform lock file on macOS. `--disable-adwin`
+explicitly disables both detection and drift-driven retraining.
 
 ## Adaptive label-partition model
 
@@ -101,9 +93,8 @@ performance deterioration, the adaptive window discards stale observations;
 ML-DynED then rebuilds the label clusters, cluster activators, binary label
 classifiers, feature scalers, gate, and decision calibration, and replays the
 surviving recent examples. The replay buffer is bounded (1,000 rows by
-default), so this remains a streaming operation. River is the preferred ADWIN
-backend, scikit-multiflow is a legacy fallback, and the bundled logarithmic-
-memory Python implementation makes ADWIN available without either package.
+default), so this remains a streaming operation. River supplies the ADWIN
+detector used by the model.
 
 The default configuration uses:
 

@@ -314,16 +314,24 @@ class Stage2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_partition([[0.9], [1]], 2)
 
-    def test_failing_migration_hook_is_observable_but_not_state_corrupting(self):
-        def fail(_label, _model):
+    def test_failing_migration_hook_propagates_and_stops_migration(self):
+        calls = []
+
+        def fail(label, _model):
+            calls.append(label)
             raise RuntimeError("hook failed")
 
         old = ((0, 1), (2,))
         new = ((0,), (1, 2))
         stage2 = OnlineBinaryRelevance(3, n_features=1, drift_response=fail)
-        moved = stage2.on_partition_change(old, new)
-        self.assertEqual(moved, (0, 1, 2))
-        self.assertEqual(len(stage2.migration_hook_errors), 3)
+        with self.assertRaisesRegex(RuntimeError, "hook failed"):
+            stage2.on_partition_change(old, new)
+
+        self.assertEqual(calls, [0])
+        np.testing.assert_array_equal(stage2.migration_counts, [1, 0, 0])
+        self.assertGreater(stage2.models[0].drift_updates_remaining, 0)
+        self.assertEqual(stage2.models[1].drift_updates_remaining, 0)
+        self.assertEqual(stage2.models[2].drift_updates_remaining, 0)
 
     def test_index_iterable_is_strict_without_breaking_all_label_indices(self):
         np.testing.assert_array_equal(

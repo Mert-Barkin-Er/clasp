@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -128,35 +127,24 @@ def main(argv=None):
     print("Output: %s" % output_path)
 
     results = []
-    failures = []
     for index, dataset_path in enumerate(datasets, start=1):
         dataset_name = dataset_path.stem
         print(
             "\n[%d/%d] Running %s"
             % (index, len(datasets), dataset_name)
         )
-        try:
-            result = run_experiment_realdata(
-                str(dataset_path),
-                dataset_name,
-                config=config,
-                max_samples=args.max_samples,
-            )
-            results.append(result)
-            pd.DataFrame(results).to_csv(output_path, index=False)
-            print("Saved completed results to %s" % output_path)
-        except Exception as exc:
-            failures.append((dataset_name, str(exc)))
-            print("ERROR in %s: %s" % (dataset_name, exc))
-            traceback.print_exc()
+        result = run_experiment_realdata(
+            str(dataset_path),
+            dataset_name,
+            config=config,
+            max_samples=args.max_samples,
+        )
+        results.append(result)
+        pd.DataFrame(results).to_csv(output_path, index=False)
+        print("Saved completed results to %s" % output_path)
 
     print("\nFinished: %d/%d datasets succeeded." % (len(results), len(datasets)))
     print("Results: %s" % output_path)
-    if failures:
-        print("Failed datasets:")
-        for dataset_name, error in failures:
-            print("  - %s: %s" % (dataset_name, error))
-        return 1
     return 0
 
 

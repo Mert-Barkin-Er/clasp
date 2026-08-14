@@ -1,6 +1,5 @@
 import argparse
 from dataclasses import replace
-import tempfile
 import uuid
 import numpy as np
 import pandas as pd
@@ -9,7 +8,7 @@ from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
-from main_realdata import experiment_variant, preflight_adwin
+from main_realdata import experiment_variant
 import os
 from datetime import datetime
 
@@ -22,15 +21,6 @@ SYNTHETIC_DATASET_NAMES = (
     "SynHPSud.arff",
     "SynHPRec.arff",
     "SynHPInc.arff",
-)
-_ADWIN_PREFLIGHT_ERRORS = (
-    ImportError,
-    AttributeError,
-    OSError,
-    RuntimeError,
-    TypeError,
-    ValueError,
-    SystemError,
 )
 
 
@@ -108,20 +98,7 @@ def _canonical_synthetic_stem(filepath):
 
 
 def _save_results(results, output_file):
-    """Atomically replace the CSV with all successfully completed arms."""
-    directory = os.path.dirname(os.path.abspath(output_file))
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=os.path.basename(output_file) + ".",
-        suffix=".tmp",
-        dir=directory,
-    )
-    os.close(descriptor)
-    try:
-        pd.DataFrame(results).to_csv(temporary, index=False)
-        os.replace(temporary, output_file)
-    finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+    pd.DataFrame(results).to_csv(output_file, index=False)
 
 
 def _synthetic_output_filename():
@@ -441,13 +418,9 @@ def main(argv=None):
     print("ADWIN adapter: %s" % ADWIN_IMPLEMENTATION_VERSION)
     print("ADWIN source: %s" % ADWIN_SOURCE_PATH)
 
-    try:
-        arff_files = discover_synthetic_arffs(
-            args.datasets_path, requested=args.dataset
-        )
-    except (FileNotFoundError, ValueError) as error:
-        print("\n%s" % error)
-        return 2
+    arff_files = discover_synthetic_arffs(
+        args.datasets_path, requested=args.dataset
+    )
     
     print(f"\nFound {len(arff_files)} datasets:")
     for f in arff_files:
@@ -473,17 +446,8 @@ def main(argv=None):
         arm = "on" if base_config.enable_adwin else "off"
         arms = ((arm, base_config),)
 
-    enabled_config = next(
-        (config for _arm, config in arms if config.enable_adwin), None
-    )
-    if enabled_config is not None:
-        try:
-            backend = preflight_adwin(enabled_config)
-        except _ADWIN_PREFLIGHT_ERRORS as error:
-            print("\nADWIN initialization failed before dataset evaluation:")
-            print("   %s" % error)
-            return 1
-        print("ADWIN backend: %s" % backend)
+    if any(config.enable_adwin for _arm, config in arms):
+        print("ADWIN backend: %s" % ADWIN_IMPLEMENTATION_VERSION)
     else:
         print("ADWIN backend: disabled")
     print(
@@ -493,35 +457,19 @@ def main(argv=None):
     output_file = _synthetic_output_filename()
     
     results = []
-    evaluation_failures = 0
     for filepath in arff_files:
         dataset_name = _canonical_synthetic_stem(filepath)
         for arm, config in arms:
             print("\nArm: ADWIN-%s" % arm)
-            try:
-                result = run_experiment(
-                    filepath,
-                    dataset_name,
-                    batch_train_ratio=batch_train_ratio,
-                    config=config,
-                )
-            except Exception as e:
-                print(f"   ERROR: {e}")
-                evaluation_failures += 1
-                continue
-
-            try:
-                _save_results(results + [result], output_file)
-            except (OSError, ValueError) as error:
-                print("   ERROR saving results: %s" % error)
-                print("   Evaluation stopped to avoid an incomplete CSV.")
-                return 1
+            result = run_experiment(
+                filepath,
+                dataset_name,
+                batch_train_ratio=batch_train_ratio,
+                config=config,
+            )
+            _save_results(results + [result], output_file)
             results.append(result)
             print(f"   [Saved to {output_file}]")
-    
-    if not results:
-        print(f"\nNo successful dataset runs. No results were written to {output_file}")
-        return 1
 
     results_df = pd.DataFrame(results)
     print(f"\n{'='*60}")
@@ -530,7 +478,7 @@ def main(argv=None):
     
     _print_summary(results_df)
     _print_adwin_comparison(results_df)
-    return 1 if evaluation_failures else 0
+    return 0
 
 
 if __name__ == "__main__":

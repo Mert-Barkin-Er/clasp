@@ -6,12 +6,14 @@ import math
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import pandas as pd
 
 from dyned_hierarchy import TwoStageConfig
 from sweep_hyperparameters import (
     DEFAULT_DATASETS_PATH,
+    _result_record,
     accuracy_compute_pareto,
     build_jobs,
     build_trial_configs,
@@ -25,13 +27,16 @@ from sweep_hyperparameters import (
 
 class HyperparameterSweepTests(unittest.TestCase):
     def test_default_dataset_path_is_anchored_to_the_project(self):
+        project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.assertEqual(
             os.path.normcase(parse_sweep_args([]).datasets_path),
             os.path.normcase(DEFAULT_DATASETS_PATH),
         )
-        self.assertTrue(os.path.isfile(os.path.join(
-            DEFAULT_DATASETS_PATH, "Enron.arff"
-        )))
+        self.assertTrue(os.path.isabs(DEFAULT_DATASETS_PATH))
+        self.assertEqual(
+            os.path.normcase(DEFAULT_DATASETS_PATH),
+            os.path.normcase(os.path.join(project_dir, "datasets")),
+        )
 
     def test_memory_horizon_and_effective_sample_limit(self):
         self.assertEqual(memory_half_life(0.001), 1000.0)
@@ -95,7 +100,6 @@ class HyperparameterSweepTests(unittest.TestCase):
                     "trial_index": trial["trial_index"],
                     "trial_id": trial["trial_id"],
                     "dataset": dataset,
-                    "status": "ok",
                     "duration_seconds": 1.0,
                     "micro_f1": micro_f1,
                     "scoring_fraction_of_flat": compute,
@@ -119,7 +123,7 @@ class HyperparameterSweepTests(unittest.TestCase):
             },
         )
 
-    def test_resume_jobs_skip_successes_and_optionally_retry_errors(self):
+    def test_resume_jobs_skip_existing_results(self):
         manifest = self._manifest()
         manifest["trials"] = manifest["trials"][:1]
         trial = manifest["trials"][0]
@@ -127,18 +131,33 @@ class HyperparameterSweepTests(unittest.TestCase):
             (trial["trial_id"], "a"): {
                 "trial_id": trial["trial_id"],
                 "dataset": "a",
-                "status": "ok",
-            },
-            (trial["trial_id"], "b"): {
-                "trial_id": trial["trial_id"],
-                "dataset": "b",
-                "status": "error",
             },
         }
+        pending = build_jobs(manifest, existing)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["dataset"], "b")
+
+        existing[(trial["trial_id"], "b")] = {
+            "trial_id": trial["trial_id"],
+            "dataset": "b",
+        }
         self.assertEqual(build_jobs(manifest, existing), [])
-        retried = build_jobs(manifest, existing, retry_errors=True)
-        self.assertEqual(len(retried), 1)
-        self.assertEqual(retried[0]["dataset"], "b")
+
+    def test_trial_failure_propagates_without_an_error_record(self):
+        job = {
+            "trial_index": 0,
+            "trial_id": "trial_0000",
+            "dataset": "toy",
+            "path": "toy.arff",
+            "config": {},
+            "max_samples": None,
+        }
+        with mock.patch(
+            "sweep_hyperparameters.run_experiment_realdata",
+            side_effect=RuntimeError("trial failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "trial failed"):
+                _result_record(job)
 
     def test_end_to_end_sweep_honors_sample_and_model_seed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -171,7 +190,8 @@ class HyperparameterSweepTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             results = pd.read_csv(os.path.join(output, "results.csv"))
             self.assertEqual(len(results), 2)
-            self.assertEqual(set(results["status"]), {"ok"})
+            self.assertNotIn("status", results.columns)
+            self.assertNotIn("error", results.columns)
             self.assertEqual(set(results["n_test"]), {3})
             self.assertEqual(set(results["sample_limit"]), {3})
             self.assertEqual(set(results["random_state"]), {7})

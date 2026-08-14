@@ -311,18 +311,14 @@ def create_manifest(args):
     }
 
 
-def _atomic_write_json(value, path):
-    temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
+def _write_json(value, path):
+    with open(path, "w", encoding="utf-8") as handle:
         json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
         handle.write("\n")
-    os.replace(temporary, path)
 
 
-def _atomic_write_csv(frame, path):
-    temporary = path + ".tmp"
-    frame.to_csv(temporary, index=False)
-    os.replace(temporary, path)
+def _write_csv(frame, path):
+    frame.to_csv(path, index=False)
 
 
 def prepare_sweep(args):
@@ -351,39 +347,32 @@ def prepare_sweep(args):
         raise FileExistsError("Output directory is not empty: %s" % output_dir)
     os.makedirs(output_dir, exist_ok=True)
     manifest = create_manifest(args)
-    _atomic_write_json(manifest, manifest_path)
+    _write_json(manifest, manifest_path)
     return output_dir, manifest
 
 
 def _result_record(job):
     started = time.perf_counter()
+    output = io.StringIO()
+    # Per-trial starvation warnings remain available in the exported
+    # diagnostics; keep repeated worker warnings from flooding the sweep
+    # console.
+    with redirect_stdout(output), redirect_stderr(output):
+        result = run_experiment_realdata(
+            job["path"],
+            job["dataset"],
+            show_progress=False,
+            config=job["config"],
+            max_samples=job["max_samples"],
+        )
     record = {
         "trial_index": int(job["trial_index"]),
         "trial_id": job["trial_id"],
         "dataset": job["dataset"],
-        "status": "error",
-        "duration_seconds": 0.0,
-        "error": "",
     }
-    try:
-        output = io.StringIO()
-        # Per-trial starvation warnings remain available in the exported
-        # diagnostics; keep repeated worker warnings from flooding the sweep
-        # console.
-        with redirect_stdout(output), redirect_stderr(output):
-            result = run_experiment_realdata(
-                job["path"],
-                job["dataset"],
-                show_progress=False,
-                config=job["config"],
-                max_samples=job["max_samples"],
-            )
-        record["status"] = "ok"
-        for name in RESULT_FIELDS:
-            if name in result:
-                record[name] = result[name]
-    except Exception as exc:
-        record["error"] = "%s: %s" % (type(exc).__name__, exc)
+    for name in RESULT_FIELDS:
+        if name in result:
+            record[name] = result[name]
     record["duration_seconds"] = time.perf_counter() - started
     return record
 
@@ -405,7 +394,7 @@ def load_result_records(path):
 def save_result_records(records, path):
     rows = list(records.values())
     rows.sort(key=lambda row: (int(row["trial_index"]), str(row["dataset"])))
-    _atomic_write_csv(pd.DataFrame(rows), path)
+    _write_csv(pd.DataFrame(rows), path)
 
 
 def summarize_results(manifest, records):
@@ -417,16 +406,12 @@ def summarize_results(manifest, records):
             row for row in result_rows
             if str(row.get("trial_id")) == trial["trial_id"]
         ]
-        successful = [row for row in matching if row.get("status") == "ok"]
         row = {
             "trial_index": trial["trial_index"],
             "trial_id": trial["trial_id"],
             "datasets_expected": dataset_count,
-            "datasets_succeeded": len(successful),
-            "datasets_failed": sum(
-                item.get("status") == "error" for item in matching
-            ),
-            "complete": len(successful) == dataset_count,
+            "datasets_succeeded": len(matching),
+            "complete": len(matching) == dataset_count,
             "total_duration_seconds": sum(
                 float(item.get("duration_seconds", 0.0)) for item in matching
             ),
@@ -436,8 +421,7 @@ def summarize_results(manifest, records):
         }
         for metric in SUMMARY_METRICS:
             values = pd.to_numeric(
-                pd.Series([item.get(metric) for item in successful]),
-                errors="coerce",
+                pd.Series([item.get(metric) for item in matching]),
             ).dropna()
             row["mean_" + metric] = (
                 float(values.mean()) if len(values) else math.nan
@@ -500,9 +484,9 @@ def accuracy_compute_pareto(summary):
 
 def write_summaries(output_dir, manifest, records):
     summary = summarize_results(manifest, records)
-    _atomic_write_csv(summary, os.path.join(output_dir, "summary.csv"))
+    _write_csv(summary, os.path.join(output_dir, "summary.csv"))
     pareto = accuracy_compute_pareto(summary)
-    _atomic_write_csv(pareto, os.path.join(output_dir, "pareto.csv"))
+    _write_csv(pareto, os.path.join(output_dir, "pareto.csv"))
 
     ranked = summary[summary["rank"].notna()]
     if not ranked.empty:
@@ -520,21 +504,17 @@ def write_summaries(output_dir, manifest, records):
             ),
             "config": trial["config"],
         }
-        _atomic_write_json(payload, os.path.join(output_dir, "best_config.json"))
+        _write_json(payload, os.path.join(output_dir, "best_config.json"))
     return summary, pareto
 
 
-def build_jobs(manifest, existing, retry_errors=False):
+def build_jobs(manifest, existing):
     jobs = []
     for trial in manifest["trials"]:
         for dataset in manifest["datasets"]:
             key = (trial["trial_id"], dataset["dataset"])
-            previous = existing.get(key)
-            if previous is not None:
-                if previous.get("status") == "ok":
-                    continue
-                if not retry_errors:
-                    continue
+            if key in existing:
+                continue
             jobs.append({
                 "trial_index": trial["trial_index"],
                 "trial_id": trial["trial_id"],
@@ -546,10 +526,10 @@ def build_jobs(manifest, existing, retry_errors=False):
     return jobs
 
 
-def run_sweep(output_dir, manifest, workers=1, retry_errors=False):
+def run_sweep(output_dir, manifest, workers=1):
     results_path = os.path.join(output_dir, "results.csv")
     records = load_result_records(results_path)
-    jobs = build_jobs(manifest, records, retry_errors=retry_errors)
+    jobs = build_jobs(manifest, records)
     total_planned = len(manifest["trials"]) * len(manifest["datasets"])
     print(
         "Sweep: %d configs x %d datasets = %d evaluations"
@@ -572,13 +552,12 @@ def run_sweep(output_dir, manifest, workers=1, retry_errors=False):
         value = record.get(metric)
         value_text = "" if value is None else " %s=%.5g" % (metric, value)
         print(
-            "[%d/%d] %s / %s: %s%s (%.2fs)"
+            "[%d/%d] %s / %s%s (%.2fs)"
             % (
                 completed,
                 len(jobs),
                 record["trial_id"],
                 record["dataset"],
-                record["status"],
                 value_text,
                 record["duration_seconds"],
             )
@@ -589,21 +568,9 @@ def run_sweep(output_dir, manifest, workers=1, retry_errors=False):
             accept(_result_record(job))
     else:
         with ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(_result_record, job): job for job in jobs}
+            futures = [executor.submit(_result_record, job) for job in jobs]
             for future in as_completed(futures):
-                job = futures[future]
-                try:
-                    record = future.result()
-                except Exception as exc:
-                    record = {
-                        "trial_index": job["trial_index"],
-                        "trial_id": job["trial_id"],
-                        "dataset": job["dataset"],
-                        "status": "error",
-                        "duration_seconds": 0.0,
-                        "error": "%s: %s" % (type(exc).__name__, exc),
-                    }
-                accept(record)
+                accept(future.result())
     return write_summaries(output_dir, manifest, records)
 
 
@@ -657,7 +624,6 @@ def parse_args(argv=None):
     )
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Write the manifest without evaluating configurations.",
@@ -714,7 +680,6 @@ def main(argv=None):
         output_dir,
         manifest,
         workers=args.workers,
-        retry_errors=args.retry_errors,
     )
     _print_summary(summary, pareto, manifest)
     return 0

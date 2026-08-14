@@ -6,8 +6,8 @@ caller supplies the revealed labels for each stream item and receives a
 event contains enough information for callers to migrate cluster-level state
 and notify per-label learners whose conditioning event changed.
 
-NetworkX is optional.  When its Louvain implementation is unavailable, the
-manager uses a deterministic greedy-modularity implementation written here.
+NetworkX provides Louvain clustering. A deterministic greedy-modularity
+implementation is available as an explicit clustering method.
 """
 
 from __future__ import annotations
@@ -907,29 +907,25 @@ class LabelClusterManager:
             communities = [(index,) for index in range(len(members))]
             backend = "isolated_singletons"
         elif method in {"auto", "louvain"}:
-            try:
-                import networkx as nx  # type: ignore
+            import networkx as nx  # type: ignore
 
-                graph = nx.Graph()
-                graph.add_nodes_from(range(len(members)))
-                for left in range(len(members) - 1):
-                    for right in range(left + 1, len(members)):
-                        weight = float(submatrix[left, right])
-                        if weight > 0.0:
-                            graph.add_edge(left, right, weight=weight)
-                detected = nx.community.louvain_communities(
-                    graph,
-                    weight="weight",
-                    resolution=self.config.resolution,
-                    seed=self.config.louvain_seed,
-                )
-                communities = [tuple(sorted(group)) for group in detected]
-                communities.sort(key=lambda part: (part[0], len(part), part))
-                backend = "networkx_louvain"
-            except (ImportError, AttributeError):
-                communities = None
-
-        if communities is None:
+            graph = nx.Graph()
+            graph.add_nodes_from(range(len(members)))
+            for left in range(len(members) - 1):
+                for right in range(left + 1, len(members)):
+                    weight = float(submatrix[left, right])
+                    if weight > 0.0:
+                        graph.add_edge(left, right, weight=weight)
+            detected = nx.community.louvain_communities(
+                graph,
+                weight="weight",
+                resolution=self.config.resolution,
+                seed=self.config.louvain_seed,
+            )
+            communities = [tuple(sorted(group)) for group in detected]
+            communities.sort(key=lambda part: (part[0], len(part), part))
+            backend = "networkx_louvain"
+        else:
             communities = _greedy_modularity_communities(
                 submatrix, resolution=self.config.resolution
             )

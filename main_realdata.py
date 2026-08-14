@@ -8,7 +8,6 @@ from contextlib import redirect_stdout
 from dyned_adwin import (
     ADWIN_IMPLEMENTATION_VERSION,
     ADWIN_SOURCE_PATH,
-    ADWINDetector,
 )
 from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
@@ -17,7 +16,6 @@ from dyned_experiment_diagnostics import compact_model_diagnostics
 import os
 from datetime import datetime
 from tqdm import tqdm
-import traceback
 
 
 PARALLEL_DATASET_WORKERS = max(1, min(
@@ -26,15 +24,6 @@ PARALLEL_DATASET_WORKERS = max(1, min(
 ))
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
-_ADWIN_PREFLIGHT_ERRORS = (
-    ImportError,
-    AttributeError,
-    OSError,
-    RuntimeError,
-    TypeError,
-    ValueError,
-    SystemError,
-)
 
 
 def safe_divide(numer, denom):
@@ -121,25 +110,6 @@ def experiment_variant(config):
         activation_mode,
         stage2_mode,
     )
-
-
-def preflight_adwin(config):
-    """Validate the optional compiled ADWIN backend before dataset loops."""
-    if not config.enable_adwin:
-        return None
-    detector = ADWINDetector(
-        delta=config.adwin_delta,
-        clock=config.adwin_clock,
-    )
-    try:
-        detector.update(0.0)
-        _ = detector.width
-    except _ADWIN_PREFLIGHT_ERRORS as error:
-        raise RuntimeError(
-            "%s ADWIN backend failed its first observation: %s: %s"
-            % (detector.backend, type(error).__name__, error)
-        ) from error
-    return detector.backend
 
 
 def run_experiment_realdata(
@@ -423,8 +393,9 @@ def main(argv=None):
 
     datasets_path = args.datasets_path
     if not os.path.isdir(datasets_path):
-        print("Dataset directory not found: %s" % datasets_path)
-        return
+        raise FileNotFoundError(
+            "Dataset directory not found: %s" % datasets_path
+        )
     arff_files = [f for f in os.listdir(datasets_path) if f.endswith('.arff')]
     arff_files.sort()
 
@@ -441,8 +412,7 @@ def main(argv=None):
         print(f"   - {f}")
     
     if not arff_files:
-        print("\nNo matching ARFF datasets found.")
-        return
+        raise ValueError("No matching ARFF datasets found.")
 
     config = TwoStageConfig(
         activation_learning_rate=args.activation_learning_rate,
@@ -474,18 +444,8 @@ def main(argv=None):
         adwin_deterioration_only=not args.adwin_two_sided,
         random_state=42,
     )
-    try:
-        adwin_backend = preflight_adwin(config)
-    except _ADWIN_PREFLIGHT_ERRORS as error:
-        print("\nADWIN initialization failed before dataset evaluation:")
-        print("   %s" % error)
-        print(
-            "   Repair the Python environment, or rerun with "
-            "--disable-adwin as a temporary bypass."
-        )
-        return
-    if adwin_backend is not None:
-        print("\nADWIN backend: %s" % adwin_backend)
+    if config.enable_adwin:
+        print("\nADWIN backend: %s" % ADWIN_IMPLEMENTATION_VERSION)
     print("\nVariant: %s" % experiment_variant(config))
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -503,19 +463,14 @@ def main(argv=None):
         for arff_file in arff_files:
             arff_path = os.path.join(datasets_path, arff_file)
             dataset_name = arff_file.replace('.arff', '')
-            try:
-                results.append(run_experiment_realdata(
-                    arff_path,
-                    dataset_name,
-                    config=config,
-                    injected_drift_sample=args.injected_drift_sample,
-                    max_samples=args.max_samples,
-                ))
-                save_results()
-            except Exception as e:
-                print(f"   ERROR: {e}")
-                traceback.print_exc()
-                continue
+            results.append(run_experiment_realdata(
+                arff_path,
+                dataset_name,
+                config=config,
+                injected_drift_sample=args.injected_drift_sample,
+                max_samples=args.max_samples,
+            ))
+            save_results()
     else:
         worker_count = min(max(1, args.workers), len(arff_files))
         print(f"\nRunning up to {worker_count} datasets at the same time")
@@ -534,21 +489,12 @@ def main(argv=None):
 
             for future in as_completed(futures):
                 arff_file = futures[future]
-                try:
-                    result, log = future.result()
-                    if log.strip():
-                        print(log.rstrip())
-                    results.append(result)
-                    print(f"   Finished {arff_file}")
-                    save_results()
-                except Exception as e:
-                    print(f"   ERROR in {arff_file}: {e}")
-                    traceback.print_exc()
-                    continue
-    
-    if not results:
-        print(f"\nNo successful dataset runs. No results were written to {output_file}")
-        return
+                result, log = future.result()
+                if log.strip():
+                    print(log.rstrip())
+                results.append(result)
+                print(f"   Finished {arff_file}")
+                save_results()
 
     results_df = pd.DataFrame(
         sorted(results, key=lambda r: dataset_order.get(r['dataset'], len(dataset_order)))

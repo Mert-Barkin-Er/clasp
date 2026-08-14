@@ -9,7 +9,6 @@ All public prediction methods are read-only. Labels are zero-based.
 
 import math
 import copy
-from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
@@ -20,10 +19,7 @@ Partition = Tuple[Tuple[int, ...], ...]
 
 
 def _strict_integer(value: Any, name: str = "value") -> int:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        raise ValueError("%s must be a finite integer" % name)
+    numeric = float(value)
     if not np.isfinite(numeric) or not numeric.is_integer():
         raise ValueError("%s must be a finite integer" % name)
     return int(numeric)
@@ -83,25 +79,19 @@ def positive_label_mask(y: Iterable[int], n_labels: int) -> np.ndarray:
         indices = list(y)
         dense = None
     else:
-        try:
-            arr = np.asarray(y)
-            if arr.ndim == 0:
-                arr = np.asarray(list(y))
-        except Exception:
+        arr = np.asarray(y)
+        if arr.ndim == 0:
             arr = np.asarray(list(y))
         if arr.ndim != 1:
             raise ValueError("y must be one-dimensional")
-        is_dense = False
-        if arr.size == n_labels:
-            try:
-                numeric = arr.astype(np.float64)
-            except (TypeError, ValueError):
-                numeric = None
-            is_dense = (
-                numeric is not None
-                and np.all(np.isfinite(numeric))
-                and np.all((numeric == 0.0) | (numeric == 1.0))
-            )
+        numeric = (
+            arr.astype(np.float64) if arr.size == n_labels else None
+        )
+        is_dense = (
+            numeric is not None
+            and np.all(np.isfinite(numeric))
+            and np.all((numeric == 0.0) | (numeric == 1.0))
+        )
         if is_dense:
             dense = numeric.astype(bool)
             indices = []
@@ -114,10 +104,7 @@ def positive_label_mask(y: Iterable[int], n_labels: int) -> np.ndarray:
 
     mask = np.zeros(n_labels, dtype=bool)
     for raw_label in indices:
-        try:
-            numeric_label = float(raw_label)
-        except (TypeError, ValueError):
-            raise ValueError("label indices must be finite integers")
+        numeric_label = float(raw_label)
         if not np.isfinite(numeric_label) or not numeric_label.is_integer():
             raise ValueError("label indices must be finite integers")
         label = int(numeric_label)
@@ -840,7 +827,6 @@ class OnlineBinaryRelevance:
         self._model_prototypes = [copy.deepcopy(model) for model in self.models]
         self.drift_response = drift_response
         self.migration_counts = np.zeros(self.n_labels, dtype=np.int64)
-        self.migration_hook_errors = deque(maxlen=100)
         self.n_training_samples = 0
 
     def reset_labels(self, labels: Iterable[int]) -> Tuple[int, ...]:
@@ -954,24 +940,10 @@ class OnlineBinaryRelevance:
                 raise ValueError("moved label %d is out of range" % label)
             model = self.models[label]
             if hasattr(model, "mark_drift"):
-                try:
-                    model.mark_drift()
-                except Exception as error:
-                    self.migration_hook_errors.append({
-                        "label": int(label),
-                        "source": "model.mark_drift",
-                        "error": repr(error),
-                    })
+                model.mark_drift()
             self.migration_counts[label] += 1
             if self.drift_response is not None:
-                try:
-                    self.drift_response(label, model)
-                except Exception as error:
-                    self.migration_hook_errors.append({
-                        "label": int(label),
-                        "source": "drift_response",
-                        "error": repr(error),
-                    })
+                self.drift_response(label, model)
         return moved
 
 def combine_two_stage_scores(

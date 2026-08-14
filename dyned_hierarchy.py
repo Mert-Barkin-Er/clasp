@@ -116,10 +116,7 @@ class TwoStageMLDynED:
     ARCHITECTURE_VERSION = "no_feature_clusters_v3_adwin"
 
     def __init__(self, n_labels, config=None, **overrides):
-        try:
-            numeric_n_labels = float(n_labels)
-        except (TypeError, ValueError):
-            raise ValueError("n_labels must be a positive integer.")
+        numeric_n_labels = float(n_labels)
         if (not np.isfinite(numeric_n_labels) or
                 not numeric_n_labels.is_integer() or numeric_n_labels < 1):
             raise ValueError("n_labels must be positive.")
@@ -179,20 +176,14 @@ class TwoStageMLDynED:
         self._adwin_history = deque(maxlen=self.config.event_history_size)
 
     def _validate_adwin_config(self):
-        try:
-            delta = float(self.config.adwin_delta)
-        except (TypeError, ValueError):
-            raise ValueError("adwin_delta must lie in (0, 1)")
+        delta = float(self.config.adwin_delta)
         if not np.isfinite(delta) or not 0.0 < delta < 1.0:
             raise ValueError("adwin_delta must lie in (0, 1)")
         for name in ("adwin_clock", "adwin_retrain_window_size"):
             value = getattr(self.config, name)
             if isinstance(value, (bool, np.bool_)):
                 raise ValueError("%s must be a positive integer" % name)
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError):
-                raise ValueError("%s must be a positive integer" % name)
+            numeric = float(value)
             if (
                 not np.isfinite(numeric)
                 or not numeric.is_integer()
@@ -335,10 +326,7 @@ class TwoStageMLDynED:
         labels = np.asarray(y)
         if labels.ndim != 1 or len(labels) != self.n_labels:
             raise ValueError("y must be a length-n_labels binary vector.")
-        try:
-            finite = np.isfinite(labels.astype(np.float64))
-        except (TypeError, ValueError):
-            raise ValueError("y must contain finite binary values.")
+        finite = np.isfinite(labels.astype(np.float64))
         if not np.all(finite) or not np.all((labels == 0) | (labels == 1)):
             raise ValueError("y must contain only binary values 0 and 1.")
         return labels.astype(np.int32)
@@ -467,10 +455,7 @@ class TwoStageMLDynED:
     def _trim_adwin_buffer(self, retained_width):
         if not self._adwin_buffer:
             return []
-        try:
-            width = int(np.ceil(float(retained_width)))
-        except (TypeError, ValueError, OverflowError):
-            width = len(self._adwin_buffer)
+        width = int(np.ceil(float(retained_width)))
         width = max(1, min(width, len(self._adwin_buffer)))
         retained = list(self._adwin_buffer)[-width:]
         self._adwin_buffer = deque(
@@ -485,10 +470,6 @@ class TwoStageMLDynED:
         } == {
             frozenset(int(label) for label in part) for part in right
         }
-
-    def _call_adwin(self, name, default=None):
-        value = getattr(self._adwin_detector, name, default)
-        return value() if callable(value) else value
 
     def _replay_classifier_example(self, sample_index, features, labels):
         score = None
@@ -577,13 +558,7 @@ class TwoStageMLDynED:
         }
         self._adwin_history.append(record)
 
-        current_detector = self._adwin_detector
-        if hasattr(current_detector, "fresh"):
-            self._adwin_detector = current_detector.fresh()
-        elif hasattr(current_detector, "reset"):
-            current_detector.reset()
-        else:
-            self._adwin_detector = self._new_adwin_detector()
+        self._adwin_detector = self._adwin_detector.fresh()
         self.samples_seen = int(sample_index)
 
     def _observe_adwin(self, trace, features, labels):
@@ -596,15 +571,15 @@ class TwoStageMLDynED:
             int(trace.sample_index), features.copy(), labels.copy()
         ))
 
-        before_estimate = float(self._call_adwin("estimation", 0.0))
-        before_width = float(self._call_adwin("width", 0.0))
+        before_estimate = float(self._adwin_detector.estimation)
+        before_width = float(self._adwin_detector.width)
         changed = bool(self._adwin_detector.update(loss))
         if not changed:
             return False
 
         self._adwin_raw_change_count += 1
-        after_estimate = float(self._call_adwin("estimation", 0.0))
-        retained_width = self._call_adwin("width", len(self._adwin_buffer))
+        after_estimate = float(self._adwin_detector.estimation)
+        retained_width = self._adwin_detector.width
         # Compare the post-cut mean with the pre-update mean after accounting
         # for the current observation.  Comparing directly with the old mean
         # biases the direction test toward the newest loss value.
@@ -615,11 +590,7 @@ class TwoStageMLDynED:
         deterioration = after_estimate > pre_cut_estimate
         if self.config.adwin_deterioration_only and not deterioration:
             self._trim_adwin_buffer(retained_width)
-            acknowledge = getattr(
-                self._adwin_detector, "acknowledge_change", None
-            )
-            if callable(acknowledge):
-                acknowledge()
+            self._adwin_detector.acknowledge_change()
             return False
 
         self._retrain_after_adwin(
@@ -682,22 +653,15 @@ class TwoStageMLDynED:
         partition_diagnostics = self.partition_manager.diagnostics
         adwin = self._adwin_detector
         adwin_backend = None
-        adwin_backend_failures = []
         adwin_width = 0
         adwin_estimation = 0.0
         if adwin is not None:
-            backend = getattr(adwin, "backend", adwin.__class__.__name__)
-            adwin_backend = backend() if callable(backend) else backend
-            failures = getattr(adwin, "backend_failures", ())
-            adwin_backend_failures = list(
-                failures() if callable(failures) else failures
-            )
-            adwin_width = int(self._call_adwin("width", 0))
-            adwin_estimation = float(self._call_adwin("estimation", 0.0))
+            adwin_backend = adwin.backend
+            adwin_width = int(adwin.width)
+            adwin_estimation = float(adwin.estimation)
         adwin_diagnostics = {
             "enabled": bool(self.config.enable_adwin),
             "backend": adwin_backend,
-            "backend_failures": adwin_backend_failures,
             "signal": "prequential_hamming_loss",
             "delta": float(self.config.adwin_delta),
             "clock": int(self.config.adwin_clock),

@@ -31,20 +31,20 @@ class ScoreThresholdOptimizer:
                  min_samples=100, update_frequency=500,
                  recall_floor_fraction=0.5, initial_threshold=0.5,
                  grid=None):
-        try:
-            numeric_n_labels = float(n_labels)
-        except (TypeError, ValueError):
-            raise ValueError("n_labels must be a positive integer.")
+        numeric_n_labels = float(n_labels)
         if (not np.isfinite(numeric_n_labels) or
                 not numeric_n_labels.is_integer() or numeric_n_labels < 1):
             raise ValueError("n_labels must be positive.")
         self.n_labels = int(numeric_n_labels)
-        if not np.isfinite(float(fbeta)) or float(fbeta) <= 0.0:
+        fbeta = float(fbeta)
+        recall_floor_fraction = float(recall_floor_fraction)
+        initial_threshold = float(initial_threshold)
+        if not np.isfinite(fbeta) or fbeta <= 0.0:
             raise ValueError("fbeta must be finite and positive.")
-        if not np.isfinite(float(recall_floor_fraction)):
+        if not np.isfinite(recall_floor_fraction):
             raise ValueError("recall_floor_fraction must be finite.")
-        if (not np.isfinite(float(initial_threshold)) or
-                not 0.0 <= float(initial_threshold) <= 1.0):
+        if (not np.isfinite(initial_threshold) or
+                not 0.0 <= initial_threshold <= 1.0):
             raise ValueError("initial_threshold must be finite and in [0, 1].")
         for name, value in {
             "history_size": history_size,
@@ -54,18 +54,16 @@ class ScoreThresholdOptimizer:
             number = float(value)
             if (not np.isfinite(number) or not number.is_integer() or number < 1):
                 raise ValueError("%s must be a positive integer." % name)
-        if not 0.0 <= float(recall_floor_fraction) <= 1.0:
+        if not 0.0 <= recall_floor_fraction <= 1.0:
             raise ValueError("recall_floor_fraction must lie in [0, 1].")
-        self.fbeta = float(fbeta)
+        self.fbeta = fbeta
         # The independent floor keeps small windows usable.
         self.history_size = max(200, int(history_size), int(min_samples))
         self.min_samples = max(1, int(min_samples))
         self.update_frequency = max(1, int(update_frequency))
-        self.recall_floor_fraction = float(
-            np.clip(recall_floor_fraction, 0.0, 1.0)
-        )
+        self.recall_floor_fraction = recall_floor_fraction
         self.thresholds = np.full(
-            self.n_labels, float(initial_threshold), dtype=np.float64
+            self.n_labels, initial_threshold, dtype=np.float64
         )
         if grid is None:
             grid = np.arange(0.05, 0.96, 0.05)
@@ -103,13 +101,11 @@ class ScoreThresholdOptimizer:
                 "Expected %d labels, received %d."
                 % (self.n_labels, len(y))
             )
-        try:
-            finite = np.isfinite(y.astype(np.float64))
-        except (TypeError, ValueError):
-            raise ValueError("labels must contain only finite binary values.")
-        if not np.all(finite) or not np.all((y == 0) | (y == 1)):
+        numeric = y.astype(np.float64)
+        if (not np.all(np.isfinite(numeric)) or
+                not np.all((numeric == 0.0) | (numeric == 1.0))):
             raise ValueError("labels must contain only binary values 0 and 1.")
-        return y.astype(np.int32)
+        return numeric.astype(np.int32)
 
     def predict(self, scores):
         scores = self._validate_scores(scores)
