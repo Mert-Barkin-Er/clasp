@@ -15,6 +15,7 @@ from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
 import os
 from datetime import datetime
+from time import perf_counter
 from tqdm import tqdm
 
 
@@ -24,6 +25,17 @@ PARALLEL_DATASET_WORKERS = max(1, min(
 ))
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
+
+
+def format_duration(seconds):
+    """Format a non-negative duration as HH:MM:SS.ss."""
+    centiseconds = int(max(0.0, float(seconds)) * 100.0 + 0.5)
+    hours, remainder = divmod(centiseconds, 60 * 60 * 100)
+    minutes, remainder = divmod(remainder, 60 * 100)
+    whole_seconds, fraction = divmod(remainder, 100)
+    return "%02d:%02d:%02d.%02d" % (
+        hours, minutes, whole_seconds, fraction
+    )
 
 
 def safe_divide(numer, denom):
@@ -84,7 +96,8 @@ def experiment_variant(config):
         config.stage2_scaler_clip,
     )
     adwin = (
-        "adwin-d%g-clock%d-window%d-%s" % (
+        "adwin-d%g-clock%d-window%d-%s-"
+        "predictor-replay-preserve-partition" % (
             config.adwin_delta,
             config.adwin_clock,
             config.adwin_retrain_window_size,
@@ -121,6 +134,7 @@ def run_experiment_realdata(
     max_samples=None,
 ):
     """Run full-stream test-then-train evaluation with bounded memory."""
+    started_at = perf_counter()
     print("\n%s" % ("=" * 60))
     print("Dataset: %s" % dataset_name)
     print("%s" % ("=" * 60))
@@ -165,7 +179,8 @@ def run_experiment_realdata(
     print("   Processed samples: %d" % n_total)
     print(
         "   Subset Acc: %.2f%%, Hamming Score: %.4f, Ex-F1: %.4f, "
-        "Micro-F1: %.4f, AP: %.4f, Rank Loss: %.4f, ADWIN Drifts: %d"
+        "Micro-F1: %.4f, AP: %.4f, Rank Loss: %.4f, "
+        "ADWIN accepted responses: %d"
         % (
             metrics["subset_accuracy"] * 100.0,
             metrics["hamming_score"],
@@ -265,6 +280,10 @@ def run_experiment_realdata(
     result.update(compact_model_diagnostics(
         model, injected_drift_sample=injected_drift_sample
     ))
+    result["duration_seconds"] = perf_counter() - started_at
+    print("   Elapsed time: %s" % format_duration(
+        result["duration_seconds"]
+    ))
     return result
 
 
@@ -295,11 +314,11 @@ def parse_args(argv=None):
         help="Run only this dataset filename or stem; repeat for several.",
     )
     parser.add_argument(
-        "--activation-learning-rate", type=float, default=0.05,
+        "--activation-learning-rate", type=float, default=0.02,
         help="Learning rate for each label-cluster activation model.",
     )
     parser.add_argument(
-        "--activation-l2", type=float, default=0.0,
+        "--activation-l2", type=float, default=0.001,
         help="L2 regularization for label-cluster activation models.",
     )
     parser.add_argument(
@@ -314,9 +333,9 @@ def parse_args(argv=None):
     parser.add_argument("--activation-scaler-decay", type=float, default=0.0)
     parser.add_argument("--activation-scaler-floor", type=float, default=0.01)
     parser.add_argument("--activation-scaler-clip", type=float, default=10.0)
-    parser.add_argument("--activation-threshold", type=float, default=0.05)
-    parser.add_argument("--activation-margin", type=int, default=1)
-    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--activation-threshold", type=float, default=0.02)
+    parser.add_argument("--activation-margin", type=int, default=2)
+    parser.add_argument("--gamma", type=float, default=0.5)
     parser.add_argument(
         "--stage2-preprocessing",
         choices=("sparse-rms", "rms", "none"),
@@ -357,13 +376,17 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--adwin-retrain-window-size", type=int, default=1000,
-        help="Maximum recent examples retained for full drift retraining.",
+        help=(
+            "Maximum recent examples retained for predictor and decision-"
+            "state replay after an accepted ADWIN alarm."
+        ),
     )
     parser.add_argument(
         "--adwin-two-sided", action="store_true",
         help=(
             "Retrain for both error increases and decreases; by default only "
-            "performance deterioration triggers a destructive rebuild."
+            "performance deterioration triggers predictor replay. The label "
+            "partition is preserved."
         ),
     )
     parser.add_argument(
@@ -472,7 +495,7 @@ def main(argv=None):
             ))
             save_results()
     else:
-        worker_count = min(max(1, args.workers), len(arff_files))
+        worker_count = 1
         print(f"\nRunning up to {worker_count} datasets at the same time")
         with ProcessPoolExecutor(max_workers=worker_count) as executor:
             futures = {
@@ -503,29 +526,31 @@ def main(argv=None):
     print(f"Results saved to: {output_file}")
     print(f"{'='*60}")
     
-    print("\n" + "=" * 140)
+    print("\n" + "=" * 152)
     print("SUMMARY OF RESULTS")
-    print("=" * 140)
+    print("=" * 152)
     print(
         f"{'Dataset':<15} {'S.Acc':>8} {'H.Sco':>8} {'Ex.Acc':>8} "
         f"{'Ex.Pre':>8} {'Ex.Rec':>8} {'Ex.F1':>8} {'Mi.F1':>8} "
-        f"{'Ma.F1':>8} {'ADWIN':>8}"
+        f"{'Ma.F1':>8} {'ADWIN':>8} {'Elapsed':>11}"
     )
-    print("-" * 140)
+    print("-" * 152)
     for _, row in results_df.iterrows():
         print(f"{row['dataset']:<15} {row['subset_accuracy']:>8.4f} {row['hamming_score']:>8.4f} "
               f"{row['example_accuracy']:>8.4f} {row['example_precision']:>8.4f} "
               f"{row['example_recall']:>8.4f} {row['example_f1']:>8.4f} "
               f"{row['micro_f1']:>8.4f} {row['macro_f1']:>8.4f} "
-              f"{row['adwin_drift_count']:>8}")
-    print("-" * 140)
+              f"{row['adwin_drift_count']:>8} "
+              f"{format_duration(row['duration_seconds']):>11}")
+    print("-" * 152)
     
     print(f"{'AVERAGE':<15} {results_df['subset_accuracy'].mean():>8.4f} {results_df['hamming_score'].mean():>8.4f} "
           f"{results_df['example_accuracy'].mean():>8.4f} {results_df['example_precision'].mean():>8.4f} "
           f"{results_df['example_recall'].mean():>8.4f} {results_df['example_f1'].mean():>8.4f} "
           f"{results_df['micro_f1'].mean():>8.4f} {results_df['macro_f1'].mean():>8.4f} "
-          f"{results_df['adwin_drift_count'].mean():>8.1f}")
-    print("=" * 140)
+          f"{results_df['adwin_drift_count'].mean():>8.1f} "
+          f"{format_duration(results_df['duration_seconds'].mean()):>11}")
+    print("=" * 152)
 
 
 if __name__ == "__main__":

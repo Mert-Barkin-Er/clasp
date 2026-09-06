@@ -20,12 +20,12 @@ from dyned_two_stage import (
 class TwoStageConfig:
     """Tuning parameters for ML-DynED without feature micro-clusters."""
 
-    cooccurrence_decay: float = 0.001
+    cooccurrence_decay: float = 0.005
     confidence: float = 0.05
-    global_min_effective_samples: float = 200.0
-    cohesion_min_effective_samples: float = 50.0
-    max_cluster_size: int = 12
-    louvain_resolution: float = 1.0
+    global_min_effective_samples: float = 50.0
+    cohesion_min_effective_samples: float = 20.0
+    max_cluster_size: int = 4
+    louvain_resolution: float = 0.75
     cluster_method: str = "auto"
     affinity_edge_threshold: float = 0.0
     forced_recluster_interval: object = None
@@ -42,28 +42,28 @@ class TwoStageConfig:
     adwin_retrain_window_size: int = 1000
     adwin_deterioration_only: bool = True
 
-    activation_learning_rate: float = 0.05
-    activation_l2: float = 0.0
+    activation_learning_rate: float = 0.02
+    activation_l2: float = 0.001
     activation_preprocessing: str = "sparse_rms"
     activation_scaler_decay: float = 0.0
     activation_scaler_clip: object = 10.0
     activation_scaler_floor: float = 0.01
-    gate_threshold: float = 0.05
-    gate_margin: int = 1
-    stage_coupling_gamma: float = 1.0
+    gate_threshold: float = 0.02
+    gate_margin: int = 2
+    stage_coupling_gamma: float = 0.5
 
     decision_mode: str = "threshold"
     top_h_initial_cardinality: int = 1
 
-    stage2_learning_rate: float = 0.05
-    stage2_l2: float = 0.0
+    stage2_learning_rate: float = 0.02
+    stage2_l2: float = 0.001
     migration_learning_rate_boost: float = 2.0
     migration_adaptation_updates: int = 20
 
     threshold_fbeta: float = 0.5
-    threshold_history_size: int = 500
-    threshold_min_samples: int = 100
-    threshold_update_frequency: int = 500
+    threshold_history_size: int = 1000
+    threshold_min_samples: int = 50
+    threshold_update_frequency: int = 100
     threshold_recall_floor_fraction: float = 0.5
     initial_label_threshold: float = 0.5
 
@@ -113,7 +113,7 @@ class TwoStageMLDynED:
     active clusters train their binary-relevance label models.
     """
 
-    ARCHITECTURE_VERSION = "no_feature_clusters_v3_adwin"
+    ARCHITECTURE_VERSION = "no_feature_clusters_v4_classifier_only_adwin"
 
     def __init__(self, n_labels, config=None, **overrides):
         numeric_n_labels = float(n_labels)
@@ -164,6 +164,8 @@ class TwoStageMLDynED:
         self._adwin_raw_change_count = 0
         self._adwin_drift_count = 0
         self._adwin_retrain_count = 0
+        self._adwin_classifier_retrain_count = 0
+        self._adwin_cluster_retrain_count = 0
         self._adwin_partition_change_count = 0
         self._adwin_replayed_samples = 0
         self._adwin_replayed_activators_scored = 0
@@ -463,14 +465,6 @@ class TwoStageMLDynED:
         )
         return retained
 
-    @staticmethod
-    def _same_partition_groups(left, right):
-        return {
-            frozenset(int(label) for label in part) for part in left
-        } == {
-            frozenset(int(label) for label in part) for part in right
-        }
-
     def _replay_classifier_example(self, sample_index, features, labels):
         score = None
         if self.config.decision_mode == "threshold":
@@ -504,22 +498,18 @@ class TwoStageMLDynED:
         )
         self._seen_positive_labels.update(positive_labels)
 
-    def _retrain_after_adwin(
+    def _retrain_classifiers_after_adwin(
         self, sample_index, loss, before_estimate, after_estimate,
         retained_width,
     ):
         retained = self._trim_adwin_buffer(retained_width)
-        old_partition = self.partition
+        preserved_partition = self.partition
 
-        # First rebuild the label-dependency partition from the complete
-        # retained window.  Classifiers are created only after this pass so
-        # every final cluster activator can learn every retained example.
-        self.partition_manager.retrain_from_window(
-            (retained_y, retained_index)
-            for retained_index, _retained_x, retained_y in retained
-        )
-        self.partition_version += 1
-
+        # ADWIN observes predictive loss, not label-dependency structure.
+        # Rebuild both classifier stages and their decision state from the
+        # retained window, but leave the partition manager and all of its
+        # affinity/trigger history intact.  Structural triggers remain solely
+        # responsible for changing the label partition.
         self.model = self._new_model(self.partition)
         self.threshold_optimizer = self._new_threshold_optimizer()
         self.top_h_tracker = self._new_top_h_tracker()
@@ -528,20 +518,11 @@ class TwoStageMLDynED:
             self._replay_classifier_example(
                 retained_index, retained_x, retained_y
             )
-        self._initialize_nursery_models()
 
         replay_size = len(retained)
-        partition_changed = not self._same_partition_groups(
-            old_partition, self.partition
-        )
         self._adwin_drift_count += 1
         self._adwin_retrain_count += 1
-        self._adwin_partition_change_count += int(partition_changed)
-        if partition_changed:
-            self._event_history.append({
-                "sample_index": int(sample_index),
-                "reason": "adwin_retrain",
-            })
+        self._adwin_classifier_retrain_count += 1
         self._adwin_replayed_samples += replay_size
         self._adwin_last_replay_size = replay_size
         self._adwin_last_drift_sample = int(sample_index)
@@ -552,14 +533,17 @@ class TwoStageMLDynED:
             "estimate_after": float(after_estimate),
             "detected_window_width": int(np.ceil(float(retained_width))),
             "replay_size": int(replay_size),
-            "partition_changed": bool(partition_changed),
-            "old_partition": [list(part) for part in old_partition],
+            "response_scope": "predictor_replay_preserve_partition",
+            "classifier_retrained": True,
+            "decision_state_retrained": True,
+            "cluster_retrained": False,
+            "partition_changed": False,
+            "old_partition": [list(part) for part in preserved_partition],
             "new_partition": [list(part) for part in self.partition],
         }
         self._adwin_history.append(record)
 
         self._adwin_detector = self._adwin_detector.fresh()
-        self.samples_seen = int(sample_index)
 
     def _observe_adwin(self, trace, features, labels):
         if self._adwin_detector is None:
@@ -593,7 +577,7 @@ class TwoStageMLDynED:
             self._adwin_detector.acknowledge_change()
             return False
 
-        self._retrain_after_adwin(
+        self._retrain_classifiers_after_adwin(
             sample_index=trace.sample_index,
             loss=loss,
             before_estimate=before_estimate,
@@ -612,26 +596,33 @@ class TwoStageMLDynED:
         if record_metrics:
             self._record_prediction_diagnostics(trace, labels)
 
-        if self._observe_adwin(trace, features, labels):
-            return self
-
-        training = self.model.train(features, labels, trace.partition)
-        self._activators_trained += int(
-            training["activation_model_update_count"]
+        classifier_retrained = self._observe_adwin(
+            trace, features, labels
         )
-        self._labels_trained += int(training["model_update_count"])
-        if self.config.decision_mode == "threshold":
-            self.threshold_optimizer.observe(trace.combined_scores, labels)
-        else:
-            self.top_h_tracker.update(
-                int(np.sum(labels)), trace.sample_index
+        if not classifier_retrained:
+            training = self.model.train(features, labels, trace.partition)
+            self._activators_trained += int(
+                training["activation_model_update_count"]
             )
+            self._labels_trained += int(training["model_update_count"])
+            if self.config.decision_mode == "threshold":
+                self.threshold_optimizer.observe(
+                    trace.combined_scores, labels
+                )
+            else:
+                self.top_h_tracker.update(
+                    int(np.sum(labels)), trace.sample_index
+                )
 
-        positive_labels = set(
-            int(label) for label in np.flatnonzero(labels)
-        )
-        self._seen_positive_labels.update(positive_labels)
+            positive_labels = set(
+                int(label) for label in np.flatnonzero(labels)
+            )
+            self._seen_positive_labels.update(positive_labels)
 
+        # The accepted-alarm row is already present in the classifier replay,
+        # but its label vector must still update the preserved structural
+        # learner exactly once.  This also permits an independently justified
+        # structural trigger to change the partition on the same sample.
         manager_was_warmup = bool(
             self.partition_manager.diagnostics["warmup"]
         )
@@ -671,8 +662,14 @@ class TwoStageMLDynED:
             "raw_detections": int(self._adwin_raw_change_count),
             "drifts": int(self._adwin_drift_count),
             "retrains": int(self._adwin_retrain_count),
-            "classifier_retrains": int(self._adwin_retrain_count),
-            "cluster_retrains": int(self._adwin_retrain_count),
+            "response_scope": "predictor_replay_preserve_partition",
+            "classifier_retrains": int(
+                self._adwin_classifier_retrain_count
+            ),
+            "decision_state_retrains": int(
+                self._adwin_classifier_retrain_count
+            ),
+            "cluster_retrains": int(self._adwin_cluster_retrain_count),
             "cluster_partition_changes": int(
                 self._adwin_partition_change_count
             ),
@@ -758,10 +755,21 @@ class TwoStageMLDynED:
                     self._adwin_replayed_label_updates
                 ),
                 "flat_scoring_equivalent": int(
-                    self._metric_samples * self.n_labels
+                    (
+                        self._metric_samples
+                        + (
+                            self._adwin_replayed_samples
+                            if self.config.decision_mode == "threshold"
+                            else 0
+                        )
+                    ) * self.n_labels
                 ),
                 "flat_training_equivalent": int(
-                    self.samples_seen * self.n_labels
+                    (
+                        self.samples_seen
+                        - self._adwin_retrain_count
+                        + self._adwin_replayed_samples
+                    ) * self.n_labels
                 ),
             },
             "partition_event_history": list(self._event_history),

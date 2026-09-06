@@ -1,5 +1,6 @@
 import argparse
 from dataclasses import replace
+import hashlib
 import uuid
 import numpy as np
 import pandas as pd
@@ -8,9 +9,10 @@ from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
-from main_realdata import experiment_variant
+from main_realdata import experiment_variant, format_duration
 import os
 from datetime import datetime
+from time import perf_counter
 
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +24,71 @@ SYNTHETIC_DATASET_NAMES = (
     "SynHPRec.arff",
     "SynHPInc.arff",
 )
+
+# Numeric best-per-row envelope reproduced in the supplied iHOMER+ benchmark
+# table (also published in the thesis appendix tables 7.2--7.5). Hamming is
+# minimized; the other three metrics are maximized.
+# The table's generic Accuracy column is intentionally excluded because its
+# implementation conflicts with the paper's stated Jaccard definition.
+SYNTHETIC_SOTA_TARGETS = {
+    "SynHPRec": {
+        "macro_f1": 0.3639,
+        "micro_f1": 0.4678,
+        "hamming_loss": 0.2231,
+        "subset_accuracy": 0.1011,
+    },
+    "SynHPInc": {
+        "macro_f1": 0.2497,
+        "micro_f1": 0.2582,
+        "hamming_loss": 0.2411,
+        "subset_accuracy": 0.0393,
+    },
+    "SynHPSud": {
+        "macro_f1": 0.3597,
+        "micro_f1": 0.3954,
+        "hamming_loss": 0.2659,
+        "subset_accuracy": 0.0398,
+    },
+    "SynRBFRec": {
+        "macro_f1": 0.3710,
+        "micro_f1": 0.3743,
+        "hamming_loss": 0.0793,
+        "subset_accuracy": 0.0988,
+    },
+    "SynRBFInc": {
+        "macro_f1": 0.2866,
+        "micro_f1": 0.3099,
+        "hamming_loss": 0.0727,
+        "subset_accuracy": 0.1042,
+    },
+}
+
+SYNTHETIC_BENCHMARK_SPECS = {
+    "SynRBFRec": {
+        "sha256": "bb4fd41251f298d2bd23886fcebf150c2e0eb71fdd4d643ed671a4a2e322cb63",
+        "n_features": 80, "n_labels": 25,
+    },
+    "SynRBFInc": {
+        "sha256": "bfa729bc40f54091847d051a9c4ca8b409740a0892c5bed481b28b73b7a084a3",
+        "n_features": 80, "n_labels": 25,
+    },
+    "SynHPSud": {
+        "sha256": "1325c884f50407883866b7d595260e10e66b4907823b74ab0485ef4679f7033a",
+        "n_features": 30, "n_labels": 8,
+    },
+    "SynHPRec": {
+        "sha256": "74c11899682395bddf25569deb2e85e026aba9ba399d40db85facedbcb6fb76e",
+        "n_features": 30, "n_labels": 8,
+    },
+    "SynHPInc": {
+        "sha256": "22a03948d57aad6915c30ee8fee78adbca689c3f37895a4ba5058caf7bd4fb55",
+        "n_features": 30, "n_labels": 8,
+    },
+}
+
+# Published values have four decimal places; sub-half-unit differences at
+# that precision are not defensible as wins.
+SOTA_ROUNDING_TOLERANCE = 0.00005
 
 
 def _adwin_delta(value):
@@ -101,6 +168,14 @@ def _save_results(results, output_file):
     pd.DataFrame(results).to_csv(output_file, index=False)
 
 
+def _file_sha256(filepath):
+    digest = hashlib.sha256()
+    with open(filepath, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _synthetic_output_filename():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     return "results_twostage_synthdata_%s_%s.csv" % (
@@ -121,6 +196,7 @@ def load_synthetic_arff(filepath):
 def run_experiment(
     filepath, dataset_name, batch_train_ratio=0.0, config=None,
 ):
+    started_at = perf_counter()
     print(f"\n{'='*60}")
     print(f"Dataset: {dataset_name}")
     print(f"{'='*60}")
@@ -207,11 +283,12 @@ def run_experiment(
           f"Rank Loss: {metric_values['ranking_loss']:.6f}, "
           f"Structural Drifts: {model.drift_count}")
     print(
-        "   ADWIN: backend=%s, raw=%d, accepted=%d, "
+        "   ADWIN: backend=%s, scope=%s, raw=%d, accepted=%d, "
         "classifier retrains=%d, cluster retrains=%d, "
         "replayed=%d, last drift=%s"
         % (
             adwin_diagnostics["backend"] or "disabled",
+            adwin_diagnostics["response_scope"],
             adwin_diagnostics["raw_detections"],
             adwin_diagnostics["drifts"],
             adwin_diagnostics["classifier_retrains"],
@@ -229,6 +306,7 @@ def run_experiment(
 
     result = {
         'dataset': dataset_name,
+        'dataset_sha256': _file_sha256(filepath),
         'model': 'TwoStageMLDynED',
         'variant': experiment_variant(model.config),
         'adwin_arm': 'on' if model.config.enable_adwin else 'off',
@@ -297,6 +375,10 @@ def run_experiment(
     }
     result.update(metric_values)
     result.update(compact_model_diagnostics(model))
+    result['duration_seconds'] = perf_counter() - started_at
+    print("   Elapsed time: %s" % format_duration(
+        result['duration_seconds']
+    ))
     return result
 
 
@@ -338,29 +420,35 @@ def parse_args(argv=None):
         "--adwin-two-sided",
         dest="adwin_deterioration_only",
         action="store_false",
-        help="Retrain on every ADWIN alarm (the synthetic-runner default).",
+        help=(
+            "Replay fresh predictor and decision state on every ADWIN alarm "
+            "while preserving the partition (the synthetic-runner default)."
+        ),
     )
     adwin_direction.add_argument(
         "--adwin-worse-only",
         dest="adwin_deterioration_only",
         action="store_true",
-        help="Retrain only when ADWIN identifies a prediction-error increase.",
+        help=(
+            "Replay fresh predictor and decision state only when ADWIN "
+            "identifies a prediction-error increase; preserve the partition."
+        ),
     )
     parser.set_defaults(adwin_deterioration_only=False)
     return parser.parse_args(argv)
 
 
 def _print_summary(results_df):
-    print("\n" + "=" * 145)
+    print("\n" + "=" * 157)
     print("SUMMARY OF RESULTS")
-    print("=" * 145)
+    print("=" * 157)
     print(
         f"{'Dataset':<11} {'Arm':<4} {'Exact %':>9} {'Hamming':>10} "
         f"{'Micro-F1':>10} {'Macro-F1':>10} {'Backend':>11} "
         f"{'Raw':>5} {'Accepted':>8} {'Cls':>5} {'Clust':>5} "
-        f"{'Replay':>8} {'Last':>7}"
+        f"{'Replay':>8} {'Last':>7} {'Elapsed':>11}"
     )
-    print("-" * 145)
+    print("-" * 157)
     for _, row in results_df.iterrows():
         backend = row["adwin_backend"] if row["adwin_enabled"] else "off"
         last = row["adwin_last_drift_sample"]
@@ -374,9 +462,10 @@ def _print_summary(results_df):
             f"{row['adwin_drift_count']:>8} "
             f"{row['adwin_classifier_retrain_count']:>5} "
             f"{row['adwin_cluster_retrain_count']:>5} "
-            f"{row['adwin_replayed_samples']:>8} {last_text:>7}"
+            f"{row['adwin_replayed_samples']:>8} {last_text:>7} "
+            f"{format_duration(row['duration_seconds']):>11}"
         )
-    print("=" * 145)
+    print("=" * 157)
 
 
 def _print_adwin_comparison(results_df):
@@ -406,6 +495,72 @@ def _print_adwin_comparison(results_df):
             f"{stem:<11} " + " ".join(f"{value:>+11.7f}" for value in delta)
         )
     print("-" * 93)
+
+
+def _print_sota_comparison(results_df):
+    """Compare definition-aligned metrics with the published row envelope."""
+    required = {
+        "dataset", "adwin_arm", "macro_f1", "micro_f1",
+        "hamming_loss", "subset_accuracy", "dataset_sha256", "protocol",
+        "n_samples", "preq_eval_samples", "batch_train_samples",
+        "n_features", "n_labels",
+    }
+    if not required.issubset(results_df.columns):
+        return
+    print("\nPublished synthetic SOTA envelope: signed margins")
+    print("(positive is better; Accuracy is omitted because its definition conflicts)")
+    print(
+        f"{'Dataset':<11} {'Arm':<4} {'Macro-F1':>11} "
+        f"{'Micro-F1':>11} {'Hamming':>11} {'Subset':>11} {'W/T':>7}"
+    )
+    print("-" * 75)
+    for _, row in results_df.iterrows():
+        target = SYNTHETIC_SOTA_TARGETS.get(row["dataset"])
+        if target is None:
+            continue
+        spec = SYNTHETIC_BENCHMARK_SPECS[row["dataset"]]
+        comparable = (
+            str(row["dataset_sha256"]) == spec["sha256"]
+            and row["protocol"] == "full_stream_test_then_train"
+            and int(row["n_samples"]) == 50000
+            and int(row["preq_eval_samples"]) == 50000
+            and int(row["batch_train_samples"]) == 0
+            and int(row["n_features"]) == spec["n_features"]
+            and int(row["n_labels"]) == spec["n_labels"]
+        )
+        if not comparable:
+            print(
+                f"{row['dataset']:<11} {row['adwin_arm']:<4} "
+                "not comparable (stream hash/schema/protocol mismatch)"
+            )
+            continue
+        margins = {
+            "macro_f1": float(row["macro_f1"]) - target["macro_f1"],
+            "micro_f1": float(row["micro_f1"]) - target["micro_f1"],
+            "hamming_loss": (
+                target["hamming_loss"] - float(row["hamming_loss"])
+            ),
+            "subset_accuracy": (
+                float(row["subset_accuracy"])
+                - target["subset_accuracy"]
+            ),
+        }
+        wins = sum(
+            value > SOTA_ROUNDING_TOLERANCE
+            for value in margins.values()
+        )
+        ties = sum(
+            abs(value) <= SOTA_ROUNDING_TOLERANCE
+            for value in margins.values()
+        )
+        print(
+            f"{row['dataset']:<11} {row['adwin_arm']:<4} "
+            f"{margins['macro_f1']:>+11.6f} "
+            f"{margins['micro_f1']:>+11.6f} "
+            f"{margins['hamming_loss']:>+11.6f} "
+            f"{margins['subset_accuracy']:>+11.6f} {wins:>3}/{ties:<3}"
+        )
+    print("-" * 75)
 
 
 def main(argv=None):
@@ -478,6 +633,7 @@ def main(argv=None):
     
     _print_summary(results_df)
     _print_adwin_comparison(results_df)
+    _print_sota_comparison(results_df)
     return 0
 
 

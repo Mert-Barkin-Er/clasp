@@ -12,6 +12,25 @@ def compact_model_diagnostics(model, injected_drift_sample=None):
     fire_history = partition.get("trigger_fire_history", [])
     adwin = diagnostics.get("adwin", {})
     adwin_events = adwin.get("event_history", [])
+    adwin_retrains = int(adwin.get("retrains", 0))
+    adwin_response_scope = str(
+        adwin.get("response_scope", "unknown")
+    )
+    legacy_adwin_scope = adwin_response_scope in {"", "unknown", "None"}
+    adwin_classifier_retrains = int(
+        adwin.get("classifier_retrains", adwin_retrains)
+    )
+    adwin_decision_state_retrains = int(
+        adwin.get(
+            "decision_state_retrains", adwin_classifier_retrains
+        )
+    )
+    adwin_cluster_retrains = int(
+        adwin.get(
+            "cluster_retrains",
+            adwin_retrains if legacy_adwin_scope else 0,
+        )
+    )
 
     disarmed = [
         trigger for trigger in cohesion if not trigger.get("armed", False)
@@ -81,13 +100,13 @@ def compact_model_diagnostics(model, injected_drift_sample=None):
         "adwin_raw_detection_count": int(
             adwin.get("raw_detections", 0)
         ),
-        "adwin_retrain_count": int(adwin.get("retrains", 0)),
-        "adwin_classifier_retrain_count": int(
-            adwin.get("classifier_retrains", adwin.get("retrains", 0))
+        "adwin_retrain_count": adwin_retrains,
+        "adwin_response_scope": adwin_response_scope,
+        "adwin_classifier_retrain_count": adwin_classifier_retrains,
+        "adwin_decision_state_retrain_count": (
+            adwin_decision_state_retrains
         ),
-        "adwin_cluster_retrain_count": int(
-            adwin.get("cluster_retrains", adwin.get("retrains", 0))
-        ),
+        "adwin_cluster_retrain_count": adwin_cluster_retrains,
         "adwin_cluster_partition_change_count": int(
             adwin.get("cluster_partition_changes", 0)
         ),
@@ -105,6 +124,14 @@ def compact_model_diagnostics(model, injected_drift_sample=None):
         "adwin_drift_timeline": ";".join(
             "%s:%s" % (
                 event.get("sample_index"), event.get("replay_size")
+            )
+            for event in adwin_events
+        ),
+        "adwin_response_timeline": ";".join(
+            "%s:%s:%s" % (
+                event.get("sample_index"),
+                event.get("response_scope", "unknown"),
+                event.get("replay_size"),
             )
             for event in adwin_events
         ),

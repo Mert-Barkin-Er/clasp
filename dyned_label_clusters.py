@@ -525,13 +525,14 @@ class LabelClusterManager:
     def reset_for_drift(self) -> None:
         """Discard learned affinities while preserving lifetime diagnostics.
 
-        ADWIN-driven model retraining replays only examples retained by its
-        adaptive window.  The replay must not mix those examples with label
-        co-occurrences or trigger baselines from the discarded concept.  This
-        method therefore restores the manager's learning state to the same
-        flat starting point used at construction, while keeping event counts,
-        trigger histories, watches, warnings, and monotonically increasing
-        cluster IDs intact.
+        Explicit full structural retraining may replay only examples retained
+        by an external adaptive window. Such a replay must not mix those
+        examples with label co-occurrences or trigger baselines from the
+        discarded concept. This standalone utility therefore restores the
+        manager's learning state to the same flat starting point used at
+        construction, while keeping lifetime diagnostics and monotonically
+        increasing cluster IDs intact. Normal ADWIN predictor responses do
+        not call this method.
         """
 
         self.cooccurrence = LazyDecayedCooccurrence(
