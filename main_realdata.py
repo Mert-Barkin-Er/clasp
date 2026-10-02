@@ -10,6 +10,7 @@ from dyned_adwin import (
     ADWIN_SOURCE_PATH,
 )
 from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
+from dyned_selective import SELECTIVE_DEFAULTS, SelectiveCLASP, selective_config
 from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
 from dyned_evaluation import PrequentialMultilabelMetrics
 from dyned_experiment_diagnostics import compact_model_diagnostics
@@ -25,6 +26,10 @@ PARALLEL_DATASET_WORKERS = max(1, min(
 ))
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
+# "selective" is SelectiveCLASP (dyned_selective); "two_stage" is the original
+# TwoStageMLDynED. The command line defaults to "selective"; library callers of
+# run_experiment_realdata keep "two_stage" unless they pass architecture.
+ARCHITECTURES = ("selective", "two_stage")
 
 
 def format_duration(seconds):
@@ -132,8 +137,21 @@ def run_experiment_realdata(
     config=None,
     injected_drift_sample=None,
     max_samples=None,
+    architecture="two_stage",
+    bucket_max=16,
+    burn_in=50,
 ):
-    """Run full-stream test-then-train evaluation with bounded memory."""
+    """Run full-stream test-then-train evaluation with bounded memory.
+
+    ``architecture="selective"`` evaluates SelectiveCLASP; ``config=None`` then
+    selects ``selective_config()`` and a dict config overrides those defaults.
+    ``bucket_max`` and ``burn_in`` apply to the selective architecture only.
+    """
+    if architecture not in ARCHITECTURES:
+        raise ValueError(
+            "architecture must be one of %s" % ", ".join(ARCHITECTURES)
+        )
+    selective = architecture == "selective"
     started_at = perf_counter()
     print("\n%s" % ("=" * 60))
     print("Dataset: %s" % dataset_name)
@@ -147,15 +165,26 @@ def run_experiment_realdata(
     )
     max_samples = _positive_integer_or_none(max_samples, "max_samples")
     if config is None:
-        config = TwoStageConfig()
+        config = selective_config() if selective else TwoStageConfig()
     elif isinstance(config, dict):
-        config = TwoStageConfig(**config)
+        config = selective_config(**config) if selective else TwoStageConfig(**config)
 
-    model = TwoStageMLDynED(n_labels=n_labels, config=config)
+    if selective:
+        model = SelectiveCLASP(
+            n_labels=n_labels, config=config,
+            bucket_max=bucket_max, burn_in=burn_in,
+        )
+    else:
+        model = TwoStageMLDynED(n_labels=n_labels, config=config)
     if injected_drift_sample is not None:
         model.watch_trigger_fires_from(injected_drift_sample)
     variant = experiment_variant(model.config)
+    if selective:
+        variant = "selective-clasp_bucket%d_burnin%d_%s" % (
+            bucket_max, burn_in, variant,
+        )
 
+    print("   Architecture: %s" % type(model).__name__)
     print("   Protocol: full-stream test-then-train")
     print("   Features: %d, Labels: %d" % (n_features, n_labels))
     metric_tracker = PrequentialMultilabelMetrics(n_labels)
@@ -194,7 +223,11 @@ def run_experiment_realdata(
 
     result = {
         "dataset": dataset_name,
-        "model": "TwoStageMLDynED",
+        "model": type(model).__name__,
+        "architecture": architecture,
+        "architecture_version": model.ARCHITECTURE_VERSION,
+        "bucket_max": bucket_max if selective else None,
+        "burn_in": burn_in if selective else None,
         "variant": variant,
         "protocol": "full_stream_test_then_train",
         "n_train": 0,
@@ -241,6 +274,17 @@ def run_experiment_realdata(
         "training_fraction_of_flat": safe_divide(
             compute["labels_trained"], compute["flat_training_equivalent"]
         ).item(),
+        # Classifier evaluations including activators, relative to flat BR.
+        "total_scoring_fraction_of_flat": safe_divide(
+            compute["activators_scored"] + compute["labels_scored"],
+            compute["flat_scoring_equivalent"],
+        ).item(),
+        "total_training_fraction_of_flat": safe_divide(
+            compute["activators_trained"] + compute["labels_trained"],
+            compute["flat_training_equivalent"],
+        ).item(),
+        "cooccurrence_decay": model.config.cooccurrence_decay,
+        "forced_recluster_interval": model.config.forced_recluster_interval,
         "final_gamma": model.config.stage_coupling_gamma,
         "activation_threshold": model.config.gate_threshold,
         "activation_margin": model.config.gate_margin,
@@ -289,7 +333,7 @@ def run_experiment_realdata(
 
 def run_experiment_worker(
     arff_path, dataset_name, config=None, injected_drift_sample=None,
-    max_samples=None,
+    max_samples=None, architecture="two_stage", bucket_max=16, burn_in=50,
 ):
     log = io.StringIO()
     with redirect_stdout(log):
@@ -300,13 +344,36 @@ def run_experiment_worker(
             config=config,
             injected_drift_sample=injected_drift_sample,
             max_samples=max_samples,
+            architecture=architecture,
+            bucket_max=bucket_max,
+            burn_in=burn_in,
         )
     return result, log.getvalue()
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Prequential evaluation for no-feature-clusters ML-DynED."
+        description=(
+            "Prequential evaluation on real datasets. Runs SelectiveCLASP by "
+            "default; --architecture two-stage runs the original TwoStageMLDynED."
+        )
+    )
+    parser.add_argument(
+        "--architecture", choices=("selective", "two-stage"),
+        default="selective",
+        help=(
+            "selective: SelectiveCLASP from dyned_selective (default); "
+            "two-stage: the original TwoStageMLDynED. Settings left unset use "
+            "the chosen architecture's defaults."
+        ),
+    )
+    parser.add_argument(
+        "--bucket-max", type=int, default=16,
+        help="Selective only: largest rare-label bucket; below 2 disables buckets.",
+    )
+    parser.add_argument(
+        "--burn-in", type=int, default=50,
+        help="Selective only: updates during which a new cluster is always admitted.",
     )
     parser.add_argument("--datasets-path", default=DEFAULT_DATASETS_PATH)
     parser.add_argument(
@@ -333,9 +400,22 @@ def parse_args(argv=None):
     parser.add_argument("--activation-scaler-decay", type=float, default=0.0)
     parser.add_argument("--activation-scaler-floor", type=float, default=0.01)
     parser.add_argument("--activation-scaler-clip", type=float, default=10.0)
-    parser.add_argument("--activation-threshold", type=float, default=0.02)
-    parser.add_argument("--activation-margin", type=int, default=2)
-    parser.add_argument("--gamma", type=float, default=0.5)
+    parser.add_argument(
+        "--activation-threshold", type=float, default=None,
+        help="Gate threshold. Default: 0.1 selective, 0.02 two-stage.",
+    )
+    parser.add_argument(
+        "--activation-margin", type=int, default=None,
+        help="Top-r gate margin. Default: 0 selective, 2 two-stage.",
+    )
+    parser.add_argument(
+        "--gamma", type=float, default=None,
+        help="Stage coupling exponent. Default: 0 selective, 0.5 two-stage.",
+    )
+    parser.add_argument(
+        "--cooccurrence-decay", type=float, default=None,
+        help="Label co-occurrence forgetting rate. Default: 0 selective, 0.005 two-stage.",
+    )
     parser.add_argument(
         "--stage2-preprocessing",
         choices=("sparse-rms", "rms", "none"),
@@ -361,7 +441,13 @@ def parse_args(argv=None):
     parser.add_argument("--random-label-clusters", action="store_true")
     parser.add_argument("--disable-global-trigger", action="store_true")
     parser.add_argument("--disable-cohesion-trigger", action="store_true")
-    parser.add_argument("--forced-recluster-interval", type=int, default=None)
+    parser.add_argument(
+        "--forced-recluster-interval", type=int, default=None,
+        help=(
+            "Samples between full re-clusterings; 0 disables. "
+            "Default: 1000 selective, disabled two-stage."
+        ),
+    )
     parser.add_argument(
         "--disable-adwin", action="store_true",
         help="Disable ADWIN performance-drift detection and model retraining.",
@@ -404,10 +490,32 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _architecture_defaults(architecture):
+    """Values used for the architecture-dependent options left unset."""
+    if architecture == "selective":
+        return dict(SELECTIVE_DEFAULTS)
+    base = TwoStageConfig()
+    return {name: getattr(base, name) for name in SELECTIVE_DEFAULTS}
+
+
 def main(argv=None):
     args = parse_args(argv)
+    architecture = args.architecture.replace("-", "_")
+    defaults = _architecture_defaults(architecture)
+
+    def chosen(value, name):
+        return defaults[name] if value is None else value
+
+    forced_recluster_interval = chosen(
+        args.forced_recluster_interval, "forced_recluster_interval"
+    )
+    if forced_recluster_interval == 0:
+        forced_recluster_interval = None
     print("=" * 60)
-    print("No-Feature-Clusters ML-DynED")
+    print(
+        "Selective CLASP" if architecture == "selective"
+        else "No-Feature-Clusters ML-DynED"
+    )
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
     print("Source: %s" % PROJECT_DIR)
@@ -446,9 +554,10 @@ def main(argv=None):
         activation_scaler_decay=args.activation_scaler_decay,
         activation_scaler_floor=args.activation_scaler_floor,
         activation_scaler_clip=args.activation_scaler_clip,
-        gate_threshold=args.activation_threshold,
-        gate_margin=args.activation_margin,
-        stage_coupling_gamma=args.gamma,
+        gate_threshold=chosen(args.activation_threshold, "gate_threshold"),
+        gate_margin=chosen(args.activation_margin, "gate_margin"),
+        stage_coupling_gamma=chosen(args.gamma, "stage_coupling_gamma"),
+        cooccurrence_decay=chosen(args.cooccurrence_decay, "cooccurrence_decay"),
         stage2_preprocessing=args.stage2_preprocessing.replace("-", "_"),
         stage2_scaler_decay=args.stage2_scaler_decay,
         stage2_scaler_floor=args.stage2_scaler_floor,
@@ -459,7 +568,7 @@ def main(argv=None):
         random_label_clusters=args.random_label_clusters,
         enable_global_trigger=not args.disable_global_trigger,
         enable_cohesion_trigger=not args.disable_cohesion_trigger,
-        forced_recluster_interval=args.forced_recluster_interval,
+        forced_recluster_interval=forced_recluster_interval,
         enable_adwin=not args.disable_adwin,
         adwin_delta=args.adwin_delta,
         adwin_clock=args.adwin_clock,
@@ -469,10 +578,17 @@ def main(argv=None):
     )
     if config.enable_adwin:
         print("\nADWIN backend: %s" % ADWIN_IMPLEMENTATION_VERSION)
-    print("\nVariant: %s" % experiment_variant(config))
+    print("\nArchitecture: %s" % architecture)
+    print("Variant: %s" % experiment_variant(config))
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_file = f'results_twostage_realdata_{timestamp}.csv'
+    prefix = "selective" if architecture == "selective" else "twostage"
+    output_file = f'results_{prefix}_realdata_{timestamp}.csv'
+    run_options = {
+        "architecture": architecture,
+        "bucket_max": args.bucket_max,
+        "burn_in": args.burn_in,
+    }
     
     results = []
     dataset_order = {f.replace('.arff', ''): i for i, f in enumerate(arff_files)}
@@ -492,6 +608,7 @@ def main(argv=None):
                 config=config,
                 injected_drift_sample=args.injected_drift_sample,
                 max_samples=args.max_samples,
+                **run_options,
             ))
             save_results()
     else:
@@ -506,6 +623,9 @@ def main(argv=None):
                     config,
                     args.injected_drift_sample,
                     args.max_samples,
+                    run_options["architecture"],
+                    run_options["bucket_max"],
+                    run_options["burn_in"],
                 ): arff_file
                 for arff_file in arff_files
             }
