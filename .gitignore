@@ -6,3 +6,4 @@
 datasets/
 *.docx
 *.png
+.DS_Store
