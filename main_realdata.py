@@ -140,26 +140,82 @@ def run_experiment_realdata(
     architecture="two_stage",
     bucket_max=16,
     burn_in=50,
+    model_observer=None,
+    metric_interval=None,
+    metric_observer=None,
 ):
     """Run full-stream test-then-train evaluation with bounded memory.
 
     ``architecture="selective"`` evaluates SelectiveCLASP; ``config=None`` then
     selects ``selective_config()`` and a dict config overrides those defaults.
     ``bucket_max`` and ``burn_in`` apply to the selective architecture only.
+    ``metric_interval`` and ``metric_observer`` stream performance checkpoints
+    with the same semantics as :func:`run_experiment_stream`.
+    """
+    schema = inspect_arff_schema(arff_path)
+    return run_experiment_stream(
+        iter_arff_rows(arff_path, schema), dataset_name,
+        n_features=schema.n_features, n_labels=schema.n_labels,
+        show_progress=show_progress, config=config,
+        injected_drift_sample=injected_drift_sample, max_samples=max_samples,
+        architecture=architecture, bucket_max=bucket_max, burn_in=burn_in,
+        model_observer=model_observer,
+        metric_interval=metric_interval, metric_observer=metric_observer,
+    )
+
+
+def run_experiment_stream(
+    rows,
+    dataset_name,
+    *,
+    n_features,
+    n_labels,
+    show_progress=True,
+    config=None,
+    injected_drift_sample=None,
+    max_samples=None,
+    architecture="two_stage",
+    bucket_max=16,
+    burn_in=50,
+    model_observer=None,
+    metric_interval=None,
+    metric_observer=None,
+):
+    """Evaluate numeric (features, labels) rows, predicting before learning.
+
+    An optional read-only ``model_observer(model)`` runs at initialization and
+    after each learned row, for streaming partition audits without retaining
+    examples. Its overhead is included in the reported elapsed time.
+
+    With ``metric_observer(checkpoint)`` and a positive ``metric_interval``,
+    emit cumulative and nonoverlapping-window metrics after each interval and
+    the final partial interval. Each dict contains every prequential metric,
+    total ``n_samples``, ``metric_scope``, and 1-based inclusive ``window_start``
+    and ``window_end`` with ``n_window_samples`` (the range covers the full
+    prefix for cumulative metrics). ``elapsed_seconds`` is wall time through
+    learning and metric evaluation, including earlier callback overhead. Both
+    scopes use the same prediction made before learning. History is delivered
+    only to the callback, never retained or added to the result. Without a
+    callback, history collection is disabled.
     """
     if architecture not in ARCHITECTURES:
         raise ValueError(
             "architecture must be one of %s" % ", ".join(ARCHITECTURES)
         )
+    if isinstance(metric_interval, (bool, np.bool_)):
+        raise ValueError("metric_interval must be a positive integer or None")
+    metric_interval = _positive_integer_or_none(metric_interval, "metric_interval")
+    if metric_observer is not None:
+        if metric_interval is None:
+            raise ValueError("metric_observer requires metric_interval")
+        if not callable(metric_observer):
+            raise TypeError("metric_observer must be callable")
     selective = architecture == "selective"
     started_at = perf_counter()
     print("\n%s" % ("=" * 60))
     print("Dataset: %s" % dataset_name)
     print("%s" % ("=" * 60))
 
-    schema = inspect_arff_schema(arff_path)
-    n_labels = schema.n_labels
-    n_features = schema.n_features
     injected_drift_sample = _positive_integer_or_none(
         injected_drift_sample, "injected_drift_sample"
     )
@@ -178,6 +234,8 @@ def run_experiment_realdata(
         model = TwoStageMLDynED(n_labels=n_labels, config=config)
     if injected_drift_sample is not None:
         model.watch_trigger_fires_from(injected_drift_sample)
+    if model_observer is not None:
+        model_observer(model)
     variant = experiment_variant(model.config)
     if selective:
         variant = "selective-clasp_bucket%d_burnin%d_%s" % (
@@ -188,7 +246,31 @@ def run_experiment_realdata(
     print("   Protocol: full-stream test-then-train")
     print("   Features: %d, Labels: %d" % (n_features, n_labels))
     metric_tracker = PrequentialMultilabelMetrics(n_labels)
-    rows = iter_arff_rows(arff_path, schema)
+    window_tracker = (
+        PrequentialMultilabelMetrics(n_labels)
+        if metric_observer is not None else None
+    )
+    window_start = 1
+    n_processed = 0
+
+    def emit_metric_checkpoint():
+        cumulative_metrics = metric_tracker.compute()
+        window_metrics = window_tracker.compute()
+        elapsed_seconds = perf_counter() - started_at
+        for scope, first_sample, values in (
+            ("cumulative", 1, cumulative_metrics),
+            ("window", window_start, window_metrics),
+        ):
+            metric_observer({
+                **values,
+                "n_samples": n_processed,
+                "elapsed_seconds": elapsed_seconds,
+                "metric_scope": scope,
+                "window_start": first_sample,
+                "window_end": n_processed,
+                "n_window_samples": values["n_samples"],
+            })
+
     if max_samples is not None:
         rows = islice(rows, max_samples)
     rows = tqdm(
@@ -201,7 +283,19 @@ def run_experiment_realdata(
         y_pred = trace.prediction
         scores = trace.combined_scores
         metric_tracker.update(y_true, y_pred, scores)
+        if window_tracker is not None:
+            window_tracker.update(y_true, y_pred, scores)
         model.learn_one(x, y_true, prediction_trace=trace)
+        if model_observer is not None:
+            model_observer(model)
+        n_processed += 1
+        if window_tracker is not None and n_processed % metric_interval == 0:
+            emit_metric_checkpoint()
+            window_tracker = PrequentialMultilabelMetrics(n_labels)
+            window_start = n_processed + 1
+
+    if window_tracker is not None and window_start <= n_processed:
+        emit_metric_checkpoint()
 
     metrics = metric_tracker.compute()
     n_total = metrics.pop("n_samples")

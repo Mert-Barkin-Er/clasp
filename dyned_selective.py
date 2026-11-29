@@ -450,13 +450,12 @@ class SelectiveCLASP(TwoStageMLDynED):
         self._bucket_max = int(bucket_max)
         super().__init__(n_labels, config=config, **overrides)
 
-    def _new_partition_manager(self):
-        manager = super()._new_partition_manager()
+    def _new_reference_partition_manager(self, partition_config):
         if self._bucket_max < 2:
-            return manager
+            return super()._new_reference_partition_manager(partition_config)
         return BucketingManager(
             n_labels=self.n_labels,
-            config=manager.config,
+            config=partition_config,
             bucket_max=self._bucket_max,
         )
 

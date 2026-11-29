@@ -6,7 +6,11 @@ import numpy as np
 
 from dyned_adwin import ADWINDetector
 from dyned_decision import AdaptiveTopH
-from dyned_label_clusters import LabelClusterConfig, LabelClusterManager
+from dyned_label_clusters import (
+    LabelClusterConfig,
+    LabelClusterManager,
+    PermutationMatchedPartitionManager,
+)
 from dyned_score_thresholds import ScoreThresholdOptimizer
 from dyned_two_stage import (
     GateSelection,
@@ -205,10 +209,7 @@ class TwoStageMLDynED:
             ),
             max_cluster_size=self.config.max_cluster_size,
             resolution=self.config.louvain_resolution,
-            cluster_method=(
-                "random_matched" if self.config.random_label_clusters
-                else self.config.cluster_method
-            ),
+            cluster_method=self.config.cluster_method,
             edge_threshold=self.config.affinity_edge_threshold,
             louvain_seed=self.config.random_state,
             forced_recluster_interval=self.config.forced_recluster_interval,
@@ -222,9 +223,16 @@ class TwoStageMLDynED:
             freeze_after_warmup=self.config.partition_mode in {"frozen", "flat"},
             nursery_min_label_mass=self.config.nursery_min_label_mass,
         )
-        return LabelClusterManager(
-            n_labels=self.n_labels, config=partition_config
-        )
+        manager = self._new_reference_partition_manager(partition_config)
+        if self.config.random_label_clusters:
+            return PermutationMatchedPartitionManager(
+                manager, seed=self.config.random_state
+            )
+        return manager
+
+    def _new_reference_partition_manager(self, partition_config):
+        """Construct the learned manager before applying random-group control."""
+        return LabelClusterManager(n_labels=self.n_labels, config=partition_config)
 
     def _new_model(self, partition):
         activation = OnlineClusterActivation(

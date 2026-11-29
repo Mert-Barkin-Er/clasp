@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -1185,3 +1185,112 @@ class LabelClusterManager:
             ).format(name, floor, maximum)
             warnings.warn(message, RuntimeWarning, stacklevel=3)
             self._warning_messages.append(message)
+
+
+class PermutationMatchedPartitionManager:
+    """Random groups with the learned reference's exact sizes and schedule.
+
+    The reference consumes the original revealed labels and owns all affinity
+    and trigger state. A single seeded permutation is applied to its final
+    partitions, after size repairs and any rare-label bucketing. Keeping that
+    permutation fixed also preserves cluster overlaps across changes, without
+    introducing additional reshuffling or migration events.
+
+    Trigger and nursery diagnostics describe the learned reference, not the
+    permuted groups. This is a controlled comparison of group membership; the
+    random groups deliberately do not choose their own adaptation schedule.
+    """
+
+    def __init__(self, reference: LabelClusterManager, seed: int) -> None:
+        if isinstance(reference, PermutationMatchedPartitionManager):
+            raise ValueError("A permutation-matched manager cannot be nested")
+        if reference.config.cluster_method == "random_matched":
+            raise ValueError(
+                "The permutation-matched reference must use learned groups; "
+                "do not combine random_label_clusters with "
+                "cluster_method='random_matched'"
+            )
+        self.reference = reference
+        self.permutation_seed = int(seed)
+        permutation = np.random.RandomState(self.permutation_seed).permutation(
+            reference.n_labels
+        )
+        self.label_permutation = tuple(int(label) for label in permutation)
+        self._partition = self._map_parts(reference.partition)
+
+    @property
+    def n_labels(self) -> int:
+        return self.reference.n_labels
+
+    @property
+    def config(self) -> LabelClusterConfig:
+        return self.reference.config
+
+    @property
+    def partition(self) -> Tuple[Tuple[int, ...], ...]:
+        return self._partition
+
+    @property
+    def diagnostics(self) -> Dict[str, object]:
+        result = dict(self.reference.diagnostics)
+        result["random_group_control"] = {
+            "method": "fixed_label_permutation",
+            "seed": self.permutation_seed,
+            "reference_cluster_method": self.config.cluster_method,
+            "exact_size_match": True,
+            "size_match_stage": "after_bucketing",
+            "event_schedule": "learned_reference",
+            "trigger_statistics": "learned_reference",
+        }
+        return result
+
+    def _map_labels(self, labels: Iterable[int]) -> Tuple[int, ...]:
+        return tuple(sorted(self.label_permutation[label] for label in labels))
+
+    def _map_parts(
+        self, parts: Iterable[Iterable[int]]
+    ) -> Tuple[Tuple[int, ...], ...]:
+        # Preserve reference cluster-ID order for activation/model alignment.
+        return tuple(self._map_labels(part) for part in parts)
+
+    def _map_snapshot(self, snapshot: PartitionSnapshot) -> PartitionSnapshot:
+        return tuple(
+            (cluster_id, self._map_labels(labels))
+            for cluster_id, labels in snapshot
+        )
+
+    def _map_event(self, event: PartitionChangeEvent) -> PartitionChangeEvent:
+        return replace(
+            event,
+            old_partition=self._map_snapshot(event.old_partition),
+            new_partition=self._map_snapshot(event.new_partition),
+            moved_labels=self._map_labels(event.moved_labels),
+            conditioning_changed_labels=self._map_labels(
+                event.conditioning_changed_labels
+            ),
+            clustering_backend=event.clustering_backend + "+permutation_matched",
+        )
+
+    def update(
+        self, y: Iterable[int], sample_index: int
+    ) -> Optional[PartitionChangeEvent]:
+        event = self.reference.update(y, sample_index)
+        if event is None:
+            return None
+        mapped = self._map_event(event)
+        self._partition = mapped.new_parts
+        return mapped
+
+    def watch_trigger_fires_from(self, sample_index: int) -> None:
+        self.reference.watch_trigger_fires_from(sample_index)
+
+    def reset_for_drift(self) -> None:
+        self.reference.reset_for_drift()
+        self._partition = self._map_parts(self.reference.partition)
+
+    def retrain_from_window(
+        self, observations: Iterable[Tuple[Iterable[int], int]]
+    ) -> Optional[PartitionChangeEvent]:
+        event = self.reference.retrain_from_window(observations)
+        self._partition = self._map_parts(self.reference.partition)
+        return None if event is None else self._map_event(event)
