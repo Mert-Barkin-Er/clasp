@@ -72,8 +72,8 @@ class LabelClusterConfig:
     disarmed_warning_after_samples: Optional[int] = None
     trigger_history_size: int = 100
     start_in_warmup: bool = True
-    enable_global_trigger: bool = True
-    enable_cohesion_trigger: bool = True
+    enable_global_trigger: bool = False
+    enable_cohesion_trigger: bool = False
     freeze_after_warmup: bool = False
     nursery_min_label_mass: Optional[float] = None
 
@@ -1138,7 +1138,7 @@ class LabelClusterManager:
         if self.config.freeze_after_warmup and not self._warmup:
             return
         blocks: List[Tuple[str, WeightedHoeffdingMean]] = []
-        if self._warmup or self.config.enable_global_trigger:
+        if self.config.enable_global_trigger:
             blocks.append(("global partition-fitness", self._global))
         if not self._warmup and self.config.enable_cohesion_trigger:
             blocks.extend(

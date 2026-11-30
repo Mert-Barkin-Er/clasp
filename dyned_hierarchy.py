@@ -35,8 +35,8 @@ class TwoStageConfig:
     forced_recluster_interval: object = None
     disarmed_warning_after_samples: object = None
     partition_mode: str = "adaptive"
-    enable_global_trigger: bool = True
-    enable_cohesion_trigger: bool = True
+    enable_global_trigger: bool = False
+    enable_cohesion_trigger: bool = False
     random_label_clusters: bool = False
     nursery_min_label_mass: object = None
 

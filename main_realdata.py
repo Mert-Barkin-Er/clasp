@@ -533,8 +533,34 @@ def parse_args(argv=None):
         default="adaptive",
     )
     parser.add_argument("--random-label-clusters", action="store_true")
-    parser.add_argument("--disable-global-trigger", action="store_true")
-    parser.add_argument("--disable-cohesion-trigger", action="store_true")
+    global_trigger = parser.add_mutually_exclusive_group()
+    global_trigger.add_argument(
+        "--enable-global-trigger",
+        dest="enable_global_trigger",
+        action="store_true",
+        help="Enable global partition-fitness drift detection (off by default).",
+    )
+    global_trigger.add_argument(
+        "--disable-global-trigger",
+        dest="enable_global_trigger",
+        action="store_false",
+        help="Disable global partition-fitness drift detection.",
+    )
+    parser.set_defaults(enable_global_trigger=False)
+    cohesion_trigger = parser.add_mutually_exclusive_group()
+    cohesion_trigger.add_argument(
+        "--enable-cohesion-trigger",
+        dest="enable_cohesion_trigger",
+        action="store_true",
+        help="Enable cohesion-based cluster splitting (off by default).",
+    )
+    cohesion_trigger.add_argument(
+        "--disable-cohesion-trigger",
+        dest="enable_cohesion_trigger",
+        action="store_false",
+        help="Disable cohesion-based cluster splitting.",
+    )
+    parser.set_defaults(enable_cohesion_trigger=False)
     parser.add_argument(
         "--forced-recluster-interval", type=int, default=None,
         help=(
@@ -660,8 +686,8 @@ def main(argv=None):
         top_h_initial_cardinality=args.top_h_initial_cardinality,
         partition_mode=args.partition_mode,
         random_label_clusters=args.random_label_clusters,
-        enable_global_trigger=not args.disable_global_trigger,
-        enable_cohesion_trigger=not args.disable_cohesion_trigger,
+        enable_global_trigger=args.enable_global_trigger,
+        enable_cohesion_trigger=args.enable_cohesion_trigger,
         forced_recluster_interval=forced_recluster_interval,
         enable_adwin=not args.disable_adwin,
         adwin_delta=args.adwin_delta,
