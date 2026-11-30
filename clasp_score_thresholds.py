@@ -1,8 +1,8 @@
 """Prequential threshold adaptation for the two-stage classifier.
 
-Unlike the legacy threshold mixin, this component stores the combined scores
-that were actually emitted before each training update.  It therefore never
-re-scores old samples with a newer partition or model state.
+This component stores the combined scores that were actually emitted before
+each training update. It therefore never re-scores old samples with a newer
+partition or model state.
 """
 from collections import deque
 
@@ -23,28 +23,28 @@ def _safe_divide(numerator, denominator):
 class ScoreThresholdOptimizer:
     """Windowed global-grid and per-label threshold optimization.
 
-    The optimization target is mean example-based F-beta, with the same
-    recall-safety idea used by the original ML-DynED threshold search.
+    The optimization target is mean example-based F-beta with a recall-safety
+    constraint.
     """
 
     def __init__(self, n_labels, fbeta=0.5, history_size=500,
                  min_samples=100, update_frequency=500,
                  recall_floor_fraction=0.5, initial_threshold=0.5,
                  grid=None):
-        try:
-            numeric_n_labels = float(n_labels)
-        except (TypeError, ValueError):
-            raise ValueError("n_labels must be a positive integer.")
+        numeric_n_labels = float(n_labels)
         if (not np.isfinite(numeric_n_labels) or
                 not numeric_n_labels.is_integer() or numeric_n_labels < 1):
             raise ValueError("n_labels must be positive.")
         self.n_labels = int(numeric_n_labels)
-        if not np.isfinite(float(fbeta)) or float(fbeta) <= 0.0:
+        fbeta = float(fbeta)
+        recall_floor_fraction = float(recall_floor_fraction)
+        initial_threshold = float(initial_threshold)
+        if not np.isfinite(fbeta) or fbeta <= 0.0:
             raise ValueError("fbeta must be finite and positive.")
-        if not np.isfinite(float(recall_floor_fraction)):
+        if not np.isfinite(recall_floor_fraction):
             raise ValueError("recall_floor_fraction must be finite.")
-        if (not np.isfinite(float(initial_threshold)) or
-                not 0.0 <= float(initial_threshold) <= 1.0):
+        if (not np.isfinite(initial_threshold) or
+                not 0.0 <= initial_threshold <= 1.0):
             raise ValueError("initial_threshold must be finite and in [0, 1].")
         for name, value in {
             "history_size": history_size,
@@ -54,18 +54,16 @@ class ScoreThresholdOptimizer:
             number = float(value)
             if (not np.isfinite(number) or not number.is_integer() or number < 1):
                 raise ValueError("%s must be a positive integer." % name)
-        if not 0.0 <= float(recall_floor_fraction) <= 1.0:
+        if not 0.0 <= recall_floor_fraction <= 1.0:
             raise ValueError("recall_floor_fraction must lie in [0, 1].")
-        self.fbeta = float(fbeta)
-        # The independent floor prevents the legacy window_size < 100 bug.
+        self.fbeta = fbeta
+        # The independent floor keeps small windows usable.
         self.history_size = max(200, int(history_size), int(min_samples))
         self.min_samples = max(1, int(min_samples))
         self.update_frequency = max(1, int(update_frequency))
-        self.recall_floor_fraction = float(
-            np.clip(recall_floor_fraction, 0.0, 1.0)
-        )
+        self.recall_floor_fraction = recall_floor_fraction
         self.thresholds = np.full(
-            self.n_labels, float(initial_threshold), dtype=np.float64
+            self.n_labels, initial_threshold, dtype=np.float64
         )
         if grid is None:
             grid = np.arange(0.05, 0.96, 0.05)
@@ -103,13 +101,11 @@ class ScoreThresholdOptimizer:
                 "Expected %d labels, received %d."
                 % (self.n_labels, len(y))
             )
-        try:
-            finite = np.isfinite(y.astype(np.float64))
-        except (TypeError, ValueError):
-            raise ValueError("labels must contain only finite binary values.")
-        if not np.all(finite) or not np.all((y == 0) | (y == 1)):
+        numeric = y.astype(np.float64)
+        if (not np.all(np.isfinite(numeric)) or
+                not np.all((numeric == 0.0) | (numeric == 1.0))):
             raise ValueError("labels must contain only binary values 0 and 1.")
-        return y.astype(np.int32)
+        return numeric.astype(np.int32)
 
     def predict(self, scores):
         scores = self._validate_scores(scores)
@@ -277,123 +273,3 @@ class ScoreThresholdOptimizer:
             "thresholds": self.thresholds.tolist(),
             "last_metrics": self.last_metrics,
         }
-
-    def state_dict(self):
-        return {
-            "n_labels": self.n_labels,
-            "fbeta": self.fbeta,
-            "history_size": self.history_size,
-            "min_samples": self.min_samples,
-            "update_frequency": self.update_frequency,
-            "recall_floor_fraction": self.recall_floor_fraction,
-            "grid": self.grid.astype(float).tolist(),
-            "thresholds": self.thresholds.astype(float).tolist(),
-            "score_history": [
-                value.astype(float).tolist() for value in self._score_history
-            ],
-            "label_history": [
-                value.astype(int).tolist() for value in self._label_history
-            ],
-            "total_observations": self.total_observations,
-            "partition_resets": self.partition_resets,
-            "optimization_attempts": self.optimization_attempts,
-            "successful_updates": self.successful_updates,
-            "since_attempt": self._since_attempt,
-            "last_metrics": None if self.last_metrics is None else dict(self.last_metrics),
-        }
-
-    def load_state_dict(self, state):
-        numeric_n_labels = float(state["n_labels"])
-        if (not np.isfinite(numeric_n_labels) or
-                not numeric_n_labels.is_integer() or numeric_n_labels < 1):
-            raise ValueError("n_labels must be a positive integer.")
-        n_labels = int(numeric_n_labels)
-        integer_config = {}
-        for name in ("history_size", "min_samples", "update_frequency"):
-            number = float(state[name])
-            if (not np.isfinite(number) or not number.is_integer() or number < 1):
-                raise ValueError("%s must be a positive integer." % name)
-            integer_config[name] = int(number)
-        recall_floor = float(state["recall_floor_fraction"])
-        if not np.isfinite(recall_floor) or not 0.0 <= recall_floor <= 1.0:
-            raise ValueError("recall_floor_fraction must lie in [0, 1].")
-        candidate = type(self)(
-            n_labels=n_labels,
-            fbeta=float(state["fbeta"]),
-            history_size=integer_config["history_size"],
-            min_samples=integer_config["min_samples"],
-            update_frequency=integer_config["update_frequency"],
-            recall_floor_fraction=recall_floor,
-            initial_threshold=0.5,
-            grid=state["grid"],
-        )
-        if candidate.history_size != integer_config["history_size"]:
-            raise ValueError("history_size state is below the independent floor.")
-        thresholds = np.asarray(state["thresholds"], dtype=np.float64)
-        if (thresholds.shape != (n_labels,) or
-                not np.all(np.isfinite(thresholds)) or
-                np.any((thresholds < 0.0) | (thresholds > 1.0))):
-            raise ValueError(
-                "thresholds must be a finite length-n_labels vector in [0, 1]."
-            )
-
-        score_values = list(state.get("score_history", []))
-        label_values = list(state.get("label_history", []))
-        if len(score_values) != len(label_values):
-            raise ValueError("score and label histories must have equal lengths.")
-        if len(score_values) > candidate.history_size:
-            raise ValueError("history exceeds the configured capacity.")
-        validated_scores = []
-        validated_labels = []
-        for value in score_values:
-            raw = np.asarray(value, dtype=np.float64).reshape(-1)
-            if np.any((raw < 0.0) | (raw > 1.0)):
-                raise ValueError("historical scores must lie in [0, 1].")
-            validated_scores.append(candidate._validate_scores(raw).copy())
-        for value in label_values:
-            validated_labels.append(candidate._validate_labels(value).copy())
-
-        counter_names = (
-            "total_observations", "partition_resets", "optimization_attempts",
-            "successful_updates", "since_attempt",
-        )
-        counters = {}
-        for name in counter_names:
-            number = float(state.get(name, 0))
-            if (not np.isfinite(number) or not number.is_integer() or
-                    number < 0):
-                raise ValueError(
-                    "%s must be a non-negative integer." % name
-                )
-            counters[name] = int(number)
-        if counters["total_observations"] < len(validated_scores):
-            raise ValueError("total_observations cannot be smaller than history.")
-        if counters["successful_updates"] > counters["optimization_attempts"]:
-            raise ValueError("successful_updates cannot exceed attempts.")
-
-        metrics = state.get("last_metrics")
-        if metrics is not None:
-            if set(metrics) != {"precision", "recall", "fbeta"}:
-                raise ValueError("last_metrics has an invalid schema.")
-            metric_values = np.asarray(list(metrics.values()), dtype=np.float64)
-            if (not np.all(np.isfinite(metric_values)) or
-                    np.any((metric_values < 0.0) | (metric_values > 1.0))):
-                raise ValueError("last_metrics values must be finite and in [0, 1].")
-
-        candidate.thresholds = thresholds.copy()
-        candidate._score_history.extend(validated_scores)
-        candidate._label_history.extend(validated_labels)
-        candidate.total_observations = counters["total_observations"]
-        candidate.partition_resets = counters["partition_resets"]
-        candidate.optimization_attempts = counters["optimization_attempts"]
-        candidate.successful_updates = counters["successful_updates"]
-        candidate._since_attempt = counters["since_attempt"]
-        candidate.last_metrics = None if metrics is None else dict(metrics)
-        self.__dict__.clear()
-        self.__dict__.update(candidate.__dict__)
-        return self
-
-    @classmethod
-    def from_state_dict(cls, state):
-        instance = cls(n_labels=int(state["n_labels"]))
-        return instance.load_state_dict(state)

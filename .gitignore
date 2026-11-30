@@ -4,3 +4,6 @@
 *.json
 *.pyc
 datasets/
+*.docx
+*.png
+.DS_Store

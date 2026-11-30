@@ -1,7 +1,5 @@
 """Streaming ARFF schema inspection and row decoding without densifying files."""
 
-from __future__ import division
-
 import csv
 import re
 from dataclasses import dataclass
@@ -11,7 +9,6 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ArffSchema:
-    relation: str
     attribute_names: tuple
     attribute_types: tuple
     feature_indices: tuple
@@ -32,15 +29,6 @@ class ArffSchema:
     @property
     def n_labels(self):
         return len(self.label_indices)
-
-    @property
-    def all_features_binary(self):
-        """Whether every feature is declared as a nominal {0, 1} field."""
-        return all(
-            _is_binary_type(self.attribute_types[index])
-            for index in self.feature_indices
-        )
-
 
 def _unquote(value):
     value = str(value).strip()
@@ -66,6 +54,7 @@ def _attribute(line):
 
 
 def _relation_label_count(relation, n_attributes):
+    """Return a signed label count: positive=first, negative=last."""
     relation = _unquote(relation)
     reorder = re.search(
         r"Reorder-R(\d+)-(\d+),1-(\d+)", relation, flags=re.IGNORECASE
@@ -81,9 +70,9 @@ def _relation_label_count(relation, n_attributes):
         flags=re.IGNORECASE,
     )
     if class_count is not None:
-        count = abs(int(class_count.group(1)))
-        if 0 < count < n_attributes:
-            return count
+        signed_count = int(class_count.group(1))
+        if 0 < abs(signed_count) < n_attributes:
+            return signed_count
     return None
 
 
@@ -94,10 +83,16 @@ def _is_binary_type(attribute_type):
 
 
 def _infer_columns(relation, names, types):
-    count = _relation_label_count(relation, len(names))
-    if count is not None:
-        label_indices = tuple(range(count))
-        feature_indices = tuple(range(count, len(names)))
+    signed_count = _relation_label_count(relation, len(names))
+    if signed_count is not None:
+        count = abs(signed_count)
+        if signed_count > 0:
+            label_indices = tuple(range(count))
+            feature_indices = tuple(range(count, len(names)))
+        else:
+            split = len(names) - count
+            feature_indices = tuple(range(split))
+            label_indices = tuple(range(split, len(names)))
         return feature_indices, label_indices
 
     named_labels = tuple(
@@ -137,7 +132,7 @@ def inspect_arff_schema(path):
     names = []
     types = []
     found_data = False
-    with open(path, "r", encoding="utf-8", errors="ignore") as stream:
+    with open(path, "r", encoding="utf-8") as stream:
         for raw_line in stream:
             line = raw_line.strip()
             if not line or line.startswith("%"):
@@ -161,7 +156,6 @@ def inspect_arff_schema(path):
     if not feature_indices or not label_indices:
         raise ValueError("ARFF schema must contain features and labels")
     return ArffSchema(
-        relation=relation,
         attribute_names=tuple(names),
         attribute_types=tuple(types),
         feature_indices=tuple(feature_indices),
@@ -171,8 +165,8 @@ def inspect_arff_schema(path):
 
 def _raw_rows(path, n_attributes):
     in_data = False
-    with open(path, "r", encoding="utf-8", errors="ignore") as stream:
-        for line_number, raw_line in enumerate(stream, start=1):
+    with open(path, "r", encoding="utf-8") as stream:
+        for raw_line in stream:
             line = raw_line.strip()
             if not line or line.startswith("%"):
                 continue
@@ -180,31 +174,36 @@ def _raw_rows(path, n_attributes):
                 if line.lower().startswith("@data"):
                     in_data = True
                 continue
-            try:
-                if line.startswith("{") and line.endswith("}"):
-                    row = ["0"] * n_attributes
-                    content = line[1:-1].strip()
-                    if content:
-                        items = next(csv.reader([content], skipinitialspace=True))
-                        for item in items:
-                            index_text, separator, value = item.strip().partition(" ")
-                            if not separator:
-                                raise ValueError("sparse item has no value")
-                            index = int(index_text)
-                            if index < 0 or index >= n_attributes:
-                                raise ValueError("sparse attribute index is out of range")
-                            row[index] = value.strip()
-                else:
-                    row = next(csv.reader([line], skipinitialspace=True))
-                    if len(row) != n_attributes:
-                        raise ValueError(
-                            "expected %d values, received %d"
-                            % (n_attributes, len(row))
-                        )
-            except Exception as error:
-                raise ValueError(
-                    "Invalid ARFF data row at line %d: %s" % (line_number, error)
-                )
+            if line.startswith("{") and line.endswith("}"):
+                row = ["0"] * n_attributes
+                content = line[1:-1].strip()
+                if content:
+                    items = next(csv.reader([content], skipinitialspace=True))
+                    for item in items:
+                        index_text, separator, value = item.strip().partition(" ")
+                        if not separator:
+                            raise ValueError("sparse item has no value")
+                        index = int(index_text)
+                        if index < 0 or index >= n_attributes:
+                            raise ValueError("sparse attribute index is out of range")
+                        row[index] = value.strip()
+            else:
+                row = next(csv.reader([line], skipinitialspace=True))
+                # Some stream generators terminate dense ARFF rows with a
+                # comma.  csv.reader represents that delimiter as one
+                # additional empty field even though the ARFF header does
+                # not declare another attribute.
+                if (
+                    line.endswith(",")
+                    and len(row) == n_attributes + 1
+                    and row[-1] == ""
+                ):
+                    row.pop()
+                if len(row) != n_attributes:
+                    raise ValueError(
+                        "expected %d values, received %d"
+                        % (n_attributes, len(row))
+                    )
             yield row
 
 
@@ -231,10 +230,7 @@ def _label_value(raw_value):
     value = _unquote(raw_value)
     if value in {"", "?"}:
         return 0
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        raise ValueError("label values must be binary")
+    number = float(value)
     if not np.isfinite(number) or number not in (0.0, 1.0):
         raise ValueError("label values must be binary")
     return int(number)
@@ -247,24 +243,14 @@ def iter_arff_rows(path, schema=None):
     if not isinstance(schema, ArffSchema):
         raise TypeError("schema must be an ArffSchema")
     dynamic_maps = {index: {} for index in schema.feature_indices}
-    for row_number, row in enumerate(
-        _raw_rows(path, len(schema.attribute_names)), start=1
-    ):
-        try:
-            features = np.asarray([
-                _feature_value(
-                    row[index], schema.attribute_types[index], dynamic_maps[index]
-                )
-                for index in schema.feature_indices
-            ], dtype=np.float64)
-            labels = np.asarray([
-                _label_value(row[index]) for index in schema.label_indices
-            ], dtype=np.int8)
-        except Exception as error:
-            raise ValueError("Could not decode ARFF data row %d: %s" % (
-                row_number, error
-            ))
+    for row in _raw_rows(path, len(schema.attribute_names)):
+        features = np.asarray([
+            _feature_value(
+                row[index], schema.attribute_types[index], dynamic_maps[index]
+            )
+            for index in schema.feature_indices
+        ], dtype=np.float64)
+        labels = np.asarray([
+            _label_value(row[index]) for index in schema.label_indices
+        ], dtype=np.int8)
         yield features, labels
-
-
-__all__ = ["ArffSchema", "inspect_arff_schema", "iter_arff_rows"]

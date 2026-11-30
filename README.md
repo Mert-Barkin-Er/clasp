@@ -1,147 +1,91 @@
-# ML-DynED
+# CLASP
 
-This repository contains two prequential multi-label stream classifiers:
+**Cluster-based Label Activation for Selective Prediction** is an online classifier for multi-label data streams. When only a few labels are relevant to each example, CLASP can skip many of the per-label predictions that flat binary relevance would make. It learns which labels occur together and uses one classifier per group to decide whether to score its members.
 
-- `TwoStageMLDynED` is the label-cluster architecture used by the experiment
-  runners. It learns a decayed label-affinity partition, predicts plausible
-  clusters with feature micro-clusters, and evaluates conditionally trained
-  binary label models only inside the gate.
-- `MLDynED` is the original flat dynamic ensemble and remains available as the
-  published baseline and ablation reference.
+## Installation
 
-## Two-stage model
+From the repository root, create a Python 3.12 environment and check that the runner loads.
+
+```sh
+conda create -n clasp -c conda-forge python=3.12 numpy pandas scikit-learn networkx river tqdm
+conda activate clasp
+python run_clasp.py --help
+```
+
+## Predict and learn in Python
+
+Each feature vector has a fixed width and contains finite numbers. The target is a binary vector with one entry per label, in the same label order for every example. Predict before revealing the target, then pass the prediction trace back to `learn_one`.
 
 ```python
-from DynED import TwoStageMLDynED
+from clasp import CLASP
 
-model = TwoStageMLDynED(n_labels=20)
+model = CLASP(n_labels=3)
+stream = [
+    ([0.8, 0.2], [1, 0, 1]),
+    ([0.1, 0.9], [0, 1, 0]),
+    ([0.7, 0.3], [1, 0, 0]),
+]
 
-for x, y in stream:
-    trace = model.predict_detailed(x)
-    prediction = trace.prediction     # per-label adaptive thresholds
-    model.learn_one(x, y, prediction_trace=trace)
-
-print(model.diagnostics())
+for features, target in stream:
+    trace = model.predict_detailed(features)
+    print(trace.prediction.tolist(), trace.combined_scores.tolist())
+    model.learn_one(features, target, prediction_trace=trace)
 ```
 
-`fit(X, Y)` is available for an initial stream warm-up. Features are
-standardized online by default, so callers should pass raw numeric features
-unless internal standardization is disabled in `TwoStageConfig`. Scaling
-statistics are cumulative by default (`feature_scaler_decay=0.0`) and do not
-inherit the fast micro-cluster fading rate. The ARFF runners detect fully
-binary feature schemas automatically and retain the
-paper's fixed radius of `0.495`; `--feature-mode` can override that decision.
-Stage 2 receives raw features through its own cumulative sparse RMS scaler.
-It freezes the first observed category of each binary coordinate as a stable
-zero reference, so both ordinary `0=absent` data and inverted encodings such
-as `NO=1` remain sparse without later coordinate flips. Non-binary coordinates
-use uncentered RMS scaling, and all outputs are clipped before online logistic
-updates. Use `--stage2-preprocessing rms` for
-plain uncentered RMS, `none` for raw features, or `shared` for the legacy
-stage-1 coordinate path. The scaler is global to stage 2: it updates exactly
-once after each stream row, independently of how many gated label learners
-update. Custom stage-2 learners therefore receive preprocessed one-dimensional
-NumPy vectors; choose `none` when a custom learner already performs scaling.
+`trace.prediction` contains the binary decisions. `trace.combined_scores` contains one score per label, with zero for labels outside the selected groups. Passing the trace lets CLASP reuse the prediction it made before seeing the target.
 
-The default configuration follows the design specification:
+## How CLASP selects labels
 
-- feature micro-cluster decay `0.25`, independent cumulative feature scaling,
-  three nearest mature clusters, mature weight `3`;
-- independent modal sparse-RMS stage-2 scaling with zero decay, RMS floor
-  `0.01`, and clip `10`;
-- co-occurrence/trigger decay `0.001`, Hoeffding confidence `0.05`;
-- global and per-cluster effective-sample floors of `200` and `50`;
-- maximum label-cluster size `12`, gate floor `0.05`, gate margin `1`;
-- stage coupling exponent `1.0`.
+1. **Learn the groups.** CLASP starts with all labels in one group. As labels arrive, it builds a co-occurrence graph and uses Louvain community detection to form a partition. Rare labels left as singletons can share an activator when grouping them lowers the estimated scoring cost.
+2. **Choose which labels to score.** An online logistic model estimates whether each multi-label group is active. The gate admits groups using an activation threshold and an adaptive number of top-ranked groups. New activators get a burn-in period. Labels that remain singletons are always scored. By default, each admitted label keeps its own classifier probability.
+3. **Update after prediction.** A group's label classifiers train when the gate admitted the group or the target contains a positive label in it. This lets a group learn even when the gate missed it. River's ADWIN monitors per-example Hamming loss. An accepted deterioration alarm rebuilds the predictors and decision state by replaying recent examples while retaining the learned label partition.
 
-The diagnostics report the current partition, trigger armed/disarmed state,
-partition changes, mature micro-cluster count, labels scored/trained, model
-migrations, and the stage-1/stage-2 false-negative decomposition.
+By default the gate threshold is `0.1`, new activators have a `50`-update burn-in, and periodic reclustering uses a `1000`-example interval. ADWIN replay is capped at `1000` examples. The reclustering interval and replay window control separate operations.
 
-Checkpoints preserve the complete online state:
+## Evaluate an ARFF stream
 
-```python
-payload = model.dumps()
-restored = TwoStageMLDynED.loads(payload)
-```
+The runner predicts, scores the prediction against the target, and then trains on each row in file order. It accepts dense and sparse UTF-8 ARFF files. Use a signed label count in the relation header to make the layout explicit. For example, `-C -2` means the **last two** attributes are labels, and `-C 2` means the **first two** are labels.
 
-`loads` uses Python pickle and must therefore receive only trusted payloads.
-
-## Evaluation runners
-
-The real-data runner reads dense and sparse ARFF files incrementally and uses
-full-stream test-then-train evaluation with bounded metric buffers:
+To try the runner, create a `datasets` directory in the repository root and save this as `datasets/toy.arff`.
 
 ```text
-python main_realdata.py --dataset Enron --workers 1
+@relation 'toy -C -2'
+@attribute temperature numeric
+@attribute humidity numeric
+@attribute sunny {0,1}
+@attribute windy {0,1}
+@data
+22,45,1,0
+17,80,0,1
+24,50,1,1
+19,65,0,0
 ```
 
-Every result row identifies `model`, `variant`, and `protocol`, and includes
-headline metrics, stage-error decomposition, compute fractions, partition
-changes, trigger fires/no-ops, disarmed warnings, and compact event timelines.
-For injected-drift streams, pass `--injected-drift-sample N` to record the
-first subsequent trigger and its time-to-fire.
-The original model remains an explicit baseline:
-
-```text
-python main_realdata.py --dataset Enron --model legacy --workers 1
+```sh
+python run_clasp.py --dataset toy
 ```
 
-The frozen evaluation arms are selectable from the command line:
+For your own data, use `--datasets-path` to select the directory. Omit `--dataset` to process every `.arff` file directly in it, or repeat the flag to select several streams. Use `--max-samples` to limit the number of rows per stream.
 
-```text
-# flat BR equivalence anchor
-python main_realdata.py --partition-mode flat
+| Experiment | Option to add |
+| --- | --- |
+| Score and train every label as a flat binary-relevance baseline | `--partition-mode flat` |
+| Keep the partition learned during warm-up | `--partition-mode frozen` |
+| Randomize label membership while matching learned group sizes | `--random-label-clusters` |
+| Disable rare-label bucketing | `--bucket-max 0` |
+| Disable ADWIN detection and replay | `--disable-adwin` |
+| Run the original two-stage variant | `--architecture two-stage` |
 
-# random clusters with sizes matched to the detected partition
-python main_realdata.py --random-label-clusters
+## Read the results
 
-# keep the first learned partition
-python main_realdata.py --partition-mode frozen
+The CLI writes one row per dataset to `results_clasp_realdata_<timestamp>.csv` in the directory where you launched it. The default model is recorded as `model=CLASP` and `architecture=selective`. Runs with `--architecture two-stage` use the `results_twostage_realdata_` prefix.
 
-# global Q trigger only
-python main_realdata.py --disable-cohesion-trigger
+| CSV field | Interpretation |
+| --- | --- |
+| `subset_accuracy` | Fraction of examples whose entire label set was predicted correctly. |
+| `micro_f1` / `macro_f1` | F1 from counts pooled across labels / mean of the individual label F1 scores. |
+| `hamming_loss` | Fraction of individual label decisions that were incorrect. |
+| `total_scoring_fraction_of_flat` | Activator and label scoring calls divided by the flat-BR scoring count. A value of `0.60` means 40% fewer scoring calls. |
+| `duration_seconds` | Measured elapsed time for the dataset run. |
 
-# soft gating and a gamma sweep point
-python main_realdata.py --gate soft --gamma 0.5
-
-# stage-2 preprocessing ablations
-python main_realdata.py --stage2-preprocessing rms
-python main_realdata.py --stage2-preprocessing none
-python main_realdata.py --stage2-preprocessing shared
-
-# adaptive label-cardinality top-h decision fallback
-python main_realdata.py --decision top-h
-
-# optional periodic safety re-clustering
-python main_realdata.py --forced-recluster-interval 10000
-```
-
-With hard gating, `gamma=0` removes stage-1 score damping inside the selected
-clusters while the gate still enforces structural filtering. Use
-`--gate soft --gamma 0` for fully ungated stage-2 scores; use
-`--partition-mode flat` for the exact flat-BR equivalence anchor.
-
-`main.py` uses the same ARFF schema decoder and two-stage model for the
-synthetic-stream suite. `generate_comparison.py` recognizes both new two-stage
-and legacy result files without relabeling one as the other. It writes average
-ranks plus complete-case Friedman statistics and Nemenyi pairwise decisions
-for every reported metric, including ranking loss and average precision. Since
-the bundled SOTA tables do not contain those two ranking measures, pass repeatable
-`--additional-results` files for joint baseline/ablation tests on them.
-
-To run the original model explicitly:
-
-```python
-from DynED import MLDynED
-
-baseline = MLDynED(n_labels=20)
-```
-
-## Tests
-
-Run the standard-library test suite from the repository root:
-
-```text
-python -m unittest discover -s tests -v
-```
+To measure the effect of clustering, run the same stream with the default settings and with `--partition-mode flat`. Compare the F1 scores, scoring fraction, and elapsed time together. A reduction in classifier calls can translate to a different percentage reduction in runtime.

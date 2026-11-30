@@ -1,9 +1,5 @@
 """Bounded-memory prequential metrics for multilabel streams."""
 
-from __future__ import division
-
-import warnings
-
 import numpy as np
 from sklearn.metrics import average_precision_score, label_ranking_loss
 
@@ -56,10 +52,7 @@ class PrequentialMultilabelMetrics:
         row = np.asarray(values).reshape(-1)
         if row.shape != (n_labels,):
             raise ValueError("%s must have length n_labels" % name)
-        try:
-            numeric = row.astype(np.float64)
-        except (TypeError, ValueError):
-            raise ValueError("%s must be binary" % name)
+        numeric = row.astype(np.float64)
         if (not np.all(np.isfinite(numeric)) or
                 not np.all((numeric == 0.0) | (numeric == 1.0))):
             raise ValueError("%s must be binary" % name)
@@ -79,10 +72,6 @@ class PrequentialMultilabelMetrics:
         if len(self._targets) >= self.chunk_rows:
             self._flush()
         return self
-
-    @property
-    def buffered_rows(self):
-        return len(self._targets)
 
     def _flush(self):
         if not self._targets:
@@ -122,16 +111,14 @@ class PrequentialMultilabelMetrics:
         if self.n_labels == 1:
             self.average_precision_sum += float(positive_count)
         elif positive_count:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                self.average_precision_sum += float(
-                    average_precision_score(
-                        targets[positive_rows],
-                        scores[positive_rows],
-                        average="samples",
-                    )
-                    * positive_count
+            self.average_precision_sum += float(
+                average_precision_score(
+                    targets[positive_rows],
+                    scores[positive_rows],
+                    average="samples",
                 )
+                * positive_count
+            )
 
         self.n_samples += rows
         self._targets.clear()
@@ -182,6 +169,3 @@ class PrequentialMultilabelMetrics:
             "ranking_loss": self.ranking_loss_sum / denominator,
             "average_precision": self.average_precision_sum / denominator,
         }
-
-
-__all__ = ["PrequentialMultilabelMetrics"]
