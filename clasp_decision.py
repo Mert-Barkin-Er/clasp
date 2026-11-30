@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 
-from dyned_two_stage import DecayedMean
+from clasp_two_stage import DecayedMean
 
 
 class AdaptiveTopH:

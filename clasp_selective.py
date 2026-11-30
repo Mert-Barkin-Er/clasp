@@ -1,4 +1,4 @@
-"""Selective CLASP: label clustering that pays for itself.
+"""CLASP performs selective prediction and training with adaptive label clusters.
 
 This module builds on the two-stage classifier without modifying it.  Every
 class subclasses the existing implementation and changes only what prevented
@@ -18,7 +18,7 @@ cluster gating from saving work:
 5. Rare buckets.  Labels left as singletons are merged into buckets whenever
    the expected per-row cost falls, so rarely active labels share one activator.
 
-``SelectiveCLASP(n_labels)`` uses ``selective_config()``: gamma 0, a gate
+``CLASP(n_labels)`` uses ``selective_config()``: gamma 0, a gate
 threshold of 0.1 without a top-r margin, and full re-clustering every 1000
 samples from undecayed co-occurrence statistics.
 """
@@ -26,9 +26,9 @@ from dataclasses import replace
 
 import numpy as np
 
-from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
-from dyned_label_clusters import LabelClusterManager
-from dyned_two_stage import (
+from clasp_hierarchy import TwoStageConfig, TwoStageCLASP
+from clasp_label_clusters import LabelClusterManager
+from clasp_two_stage import (
     GateSelection,
     OnlineBinaryRelevance,
     OnlineClusterActivation,
@@ -53,7 +53,7 @@ SELECTIVE_DEFAULTS = {
 
 
 def selective_config(**overrides):
-    """Return the TwoStageConfig used by SelectiveCLASP by default."""
+    """Return the TwoStageConfig used by CLASP by default."""
     values = dict(SELECTIVE_DEFAULTS)
     values.update(overrides)
     return TwoStageConfig(**values)
@@ -425,11 +425,11 @@ class BucketingManager(LabelClusterManager):
         return merged, backend + "+rare_buckets"
 
 
-class SelectiveCLASP(TwoStageMLDynED):
+class CLASP(TwoStageCLASP):
     """Streaming two-stage classifier whose label clusters save work.
 
-    The ``predict(x)`` then ``learn_one(x, y)`` workflow and the diagnostics
-    are those of :class:`TwoStageMLDynED`.  ``config=None`` selects
+    The ``predict_detailed(x)`` then ``learn_one(x, y)`` workflow and the diagnostics
+    are those of :class:`TwoStageCLASP`.  ``config=None`` selects
     :func:`selective_config`.  ``bucket_max < 2`` disables rare buckets.
     """
 
@@ -552,3 +552,6 @@ class SelectiveCLASP(TwoStageMLDynED):
         summary = self._event_summary(event)
         self._event_history.append(summary)
         return summary
+
+
+SelectiveCLASP = CLASP

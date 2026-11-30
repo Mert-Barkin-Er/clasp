@@ -5,15 +5,15 @@ import numpy as np
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import redirect_stdout
-from dyned_adwin import (
+from clasp_adwin import (
     ADWIN_IMPLEMENTATION_VERSION,
     ADWIN_SOURCE_PATH,
 )
-from dyned_hierarchy import TwoStageConfig, TwoStageMLDynED
-from dyned_selective import SELECTIVE_DEFAULTS, SelectiveCLASP, selective_config
-from dyned_arff_stream import inspect_arff_schema, iter_arff_rows
-from dyned_evaluation import PrequentialMultilabelMetrics
-from dyned_experiment_diagnostics import compact_model_diagnostics
+from clasp import CLASP, TwoStageCLASP, TwoStageConfig, selective_config
+from clasp_selective import SELECTIVE_DEFAULTS
+from clasp_arff_stream import inspect_arff_schema, iter_arff_rows
+from clasp_evaluation import PrequentialMultilabelMetrics
+from clasp_experiment_diagnostics import compact_model_diagnostics
 import os
 from datetime import datetime
 from time import perf_counter
@@ -21,15 +21,19 @@ from tqdm import tqdm
 
 
 PARALLEL_DATASET_WORKERS = max(1, min(
-    int(os.getenv("MLDYNED_DATASET_WORKERS", "1")),
+    int(os.getenv("CLASP_DATASET_WORKERS", "1")),
     os.cpu_count() or 1,
 ))
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATASETS_PATH = os.path.join(PROJECT_DIR, "datasets")
-# "selective" is SelectiveCLASP (dyned_selective); "two_stage" is the original
-# TwoStageMLDynED. The command line defaults to "selective"; library callers of
-# run_experiment_realdata keep "two_stage" unless they pass architecture.
+# Result files use stable architecture keys across model renames.
 ARCHITECTURES = ("selective", "two_stage")
+
+
+def _architecture_key(name):
+    if name == "clasp":
+        return "selective"
+    return "two_stage" if name == "two-stage" else name
 
 
 def format_duration(seconds):
@@ -146,8 +150,8 @@ def run_experiment_realdata(
 ):
     """Run full-stream test-then-train evaluation with bounded memory.
 
-    ``architecture="selective"`` evaluates SelectiveCLASP; ``config=None`` then
-    selects ``selective_config()`` and a dict config overrides those defaults.
+    ``architecture="clasp"`` evaluates CLASP using ``selective_config()``
+    by default. A dict config overrides those defaults.
     ``bucket_max`` and ``burn_in`` apply to the selective architecture only.
     ``metric_interval`` and ``metric_observer`` stream performance checkpoints
     with the same semantics as :func:`run_experiment_stream`.
@@ -198,9 +202,10 @@ def run_experiment_stream(
     only to the callback, never retained or added to the result. Without a
     callback, history collection is disabled.
     """
+    architecture = _architecture_key(architecture)
     if architecture not in ARCHITECTURES:
         raise ValueError(
-            "architecture must be one of %s" % ", ".join(ARCHITECTURES)
+            "architecture must be one of %s" % ", ".join(("clasp", *ARCHITECTURES))
         )
     if isinstance(metric_interval, (bool, np.bool_)):
         raise ValueError("metric_interval must be a positive integer or None")
@@ -226,12 +231,12 @@ def run_experiment_stream(
         config = selective_config(**config) if selective else TwoStageConfig(**config)
 
     if selective:
-        model = SelectiveCLASP(
+        model = CLASP(
             n_labels=n_labels, config=config,
             bucket_max=bucket_max, burn_in=burn_in,
         )
     else:
-        model = TwoStageMLDynED(n_labels=n_labels, config=config)
+        model = TwoStageCLASP(n_labels=n_labels, config=config)
     if injected_drift_sample is not None:
         model.watch_trigger_fires_from(injected_drift_sample)
     if model_observer is not None:
@@ -448,17 +453,16 @@ def run_experiment_worker(
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Prequential evaluation on real datasets. Runs SelectiveCLASP by "
-            "default; --architecture two-stage runs the original TwoStageMLDynED."
+            "Prequential evaluation on real datasets. Runs CLASP by "
+            "default; --architecture two-stage runs the original TwoStageCLASP."
         )
     )
     parser.add_argument(
-        "--architecture", choices=("selective", "two-stage"),
-        default="selective",
+        "--architecture", choices=("clasp", "selective", "two-stage"),
+        default="clasp",
         help=(
-            "selective: SelectiveCLASP from dyned_selective (default); "
-            "two-stage: the original TwoStageMLDynED. Settings left unset use "
-            "the chosen architecture's defaults."
+            "Run CLASP (default, also accepted as 'selective') or its original "
+            "two-stage variant. Each uses its own configuration defaults."
         ),
     )
     parser.add_argument(
@@ -620,7 +624,7 @@ def _architecture_defaults(architecture):
 
 def main(argv=None):
     args = parse_args(argv)
-    architecture = args.architecture.replace("-", "_")
+    architecture = _architecture_key(args.architecture)
     defaults = _architecture_defaults(architecture)
 
     def chosen(value, name):
@@ -632,10 +636,7 @@ def main(argv=None):
     if forced_recluster_interval == 0:
         forced_recluster_interval = None
     print("=" * 60)
-    print(
-        "Selective CLASP" if architecture == "selective"
-        else "No-Feature-Clusters ML-DynED"
-    )
+    print("CLASP" if architecture == "selective" else "TwoStageCLASP")
     print("Prequential Evaluation on Real Datasets")
     print("=" * 60)
     print("Source: %s" % PROJECT_DIR)
@@ -702,7 +703,7 @@ def main(argv=None):
     print("Variant: %s" % experiment_variant(config))
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    prefix = "selective" if architecture == "selective" else "twostage"
+    prefix = "clasp" if architecture == "selective" else "twostage"
     output_file = f'results_{prefix}_realdata_{timestamp}.csv'
     run_options = {
         "architecture": architecture,

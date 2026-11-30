@@ -1,20 +1,14 @@
-# ML-DynED
+# CLASP
 
-This repository contains a prequential multi-label stream classifier:
-
-- `TwoStageMLDynED` is the adaptive label-partition architecture used by the
-  experiment runners. NetworkX Louvain clustering maintains decayed
-  label-affinity groups, one online logistic model predicts the activation of
-  each label cluster, and binary-relevance models are evaluated and trained
-  only in the relevant clusters.
-
-The active `TwoStageMLDynED` design has no feature micro-clusters. Cluster
-activation is learned directly by online logistic models rather than nearest
-micro-cluster matching.
+CLASP is a prequential multi-label stream classifier. It groups labels by
+co-occurrence, predicts which groups are active, and scores the binary
+classifiers for the admitted labels. The real-data CLI runs `CLASP` by
+default. Use `--architecture two-stage` to run the original `TwoStageCLASP`
+variant.
 
 ## Installation and ADWIN check
 
-ML-DynED uses River's ADWIN implementation directly. NumPy and River must be
+CLASP uses River's ADWIN implementation directly. NumPy and River must be
 installed for the same Python interpreter and platform. You can check the
 installation with:
 
@@ -27,8 +21,8 @@ different NumPy binary interface. The most reliable repair is a clean
 environment whose packages are resolved together, for example:
 
 ```text
-conda create -n mldyned-adwin -c conda-forge python=3.11 numpy pandas scipy scikit-learn networkx tqdm river
-conda activate mldyned-adwin
+conda create -n clasp-adwin -c conda-forge python=3.11 numpy pandas scipy scikit-learn networkx tqdm river
+conda activate clasp-adwin
 ```
 
 The checked-in `environment.yaml` is a legacy Linux/Python 3.8 export and
@@ -38,9 +32,9 @@ explicitly disables both detection and drift-driven retraining.
 ## Adaptive label-partition model
 
 ```python
-from dyned_hierarchy import TwoStageMLDynED
+from clasp import CLASP
 
-model = TwoStageMLDynED(n_labels=20)
+model = CLASP(n_labels=20)
 
 for x, y in stream:
     trace = model.predict_detailed(x)
@@ -53,12 +47,10 @@ print(model.diagnostics())
 The runtime API is deliberately prequential: call `predict_detailed(x)` before
 revealing the labels, then pass that exact trace to
 `learn_one(x, y, prediction_trace=trace)`. This avoids scoring the row twice
-and ensures diagnostics describe the emitted prediction. Every cluster
-activator is evaluated and the activation rule selects a small set of
-plausible clusters. Only the binary-relevance classifiers inside those
-activated clusters are scored. At training time, all cluster activators learn
-the revealed meta-label vector, while binary classifiers are updated only for
-labels in true-active clusters.
+and ensures diagnostics describe the emitted prediction. CLASP scores the
+label classifiers in admitted clusters. By default it trains them when a
+cluster was admitted or contains a true label. Singleton clusters bypass the
+gate and their label classifiers train on every row.
 
 For a label \(l\) in cluster \(j\), the final score is
 `activation_score[j] ** gamma * br_probability[l]`; labels outside the
@@ -74,8 +66,8 @@ use uncentered RMS scaling, and outputs are clipped before online logistic
 updates. Use `rms` for plain uncentered RMS or `none` for raw features:
 
 ```text
-python main_realdata.py --activation-preprocessing rms
-python main_realdata.py --stage2-preprocessing none
+python run_clasp.py --activation-preprocessing rms
+python run_clasp.py --stage2-preprocessing none
 ```
 
 Each scaler updates exactly once per stream row, independently of how many
@@ -84,32 +76,21 @@ one-dimensional NumPy vectors; choose `none` when a custom learner already
 performs scaling.
 
 Decayed label co-occurrence and cohesion statistics can trigger
-re-partitioning. Exact cluster activators are preserved, changed activation
-targets are reset, and affected binary label models enter a short migration
-adaptation period.
+re-partitioning. CLASP preserves activators for identical clusters and can
+initialize new activators from their member labels' classifiers.
 
 ADWIN separately monitors the prequential Hamming loss. When it detects a
 performance deterioration, the adaptive window discards stale observations;
-ML-DynED then rebuilds the label clusters, cluster activators, binary label
-classifiers, feature scalers, gate, and decision calibration, and replays the
-surviving recent examples. The replay buffer is bounded (1,000 rows by
+CLASP keeps the current label partition, rebuilds the classifiers, feature
+scalers, gate, and decision calibration, and replays the surviving recent
+examples. The replay buffer is bounded (1,000 rows by
 default), so this remains a streaming operation. River supplies the ADWIN
 detector used by the model.
 
-The default configuration uses:
-
-- online logistic cluster activators with learning rate `0.05`, zero L2, and
-  modal sparse-RMS preprocessing with zero decay, RMS floor `0.01`, and clip
-  `10`;
-- the same default preprocessing for the conditional binary-relevance layer;
-- co-occurrence/trigger decay `0.001` and Hoeffding confidence `0.05`;
-- global and per-cluster effective-sample floors of `200` and `50`;
-- a maximum label-cluster size of `12`;
-- activation threshold `0.05`, activation margin `1`, and coupling exponent
-  `1.0`;
-- adaptive per-label threshold decisions.
-- ADWIN with delta `0.002`, checks every `32` rows, and a maximum retraining
-  window of `1000` rows.
+The default CLASP configuration uses an activation threshold of `0.1`, a
+top-r margin of `0`, and a coupling exponent of `0`. It reclusters every
+`1000` rows using cumulative co-occurrences. Use `selective_config()` from
+`clasp` to inspect the full configuration.
 
 Diagnostics report the current label partition, trigger armed/disarmed state,
 partition changes, labels scored and trained, and separate
@@ -146,8 +127,14 @@ The real-data runner reads dense and sparse ARFF files incrementally and uses
 full-stream test-then-train evaluation with bounded metric buffers:
 
 ```text
-python main_realdata.py --dataset Enron --workers 1
+python run_clasp.py --dataset Enron --workers 1
 ```
+
+Use `--architecture clasp` to select CLASP explicitly. The existing
+`--architecture selective` spelling selects the same model. Set
+`CLASP_DATASET_WORKERS` to configure the default value of `--workers`.
+New CLASP result files use the name `results_clasp_realdata_<timestamp>.csv`.
+Their `model` field is `CLASP` and their `architecture` field is `selective`.
 
 Every result row identifies `model`, `variant`, and `protocol`. Two-stage
 variants include `no-feature-clusters`, and result rows include headline
@@ -160,39 +147,39 @@ The label-partition evaluation arms are selectable from the command line:
 
 ```text
 # flat BR equivalence anchor without adaptive label partitions
-python main_realdata.py --partition-mode flat
+python run_clasp.py --partition-mode flat
 
 # random clusters with sizes matched to the detected partition
-python main_realdata.py --random-label-clusters
+python run_clasp.py --random-label-clusters
 
 # keep the first learned partition
-python main_realdata.py --partition-mode frozen
+python run_clasp.py --partition-mode frozen
 
 # global Q trigger only
-python main_realdata.py --disable-cohesion-trigger
+python run_clasp.py --disable-cohesion-trigger
 
 # remove activation-score damping inside activated clusters
-python main_realdata.py --gamma 0
+python run_clasp.py --gamma 0
 
 # cluster-activation rule and preprocessing ablations
-python main_realdata.py --activation-threshold 0.1 --activation-margin 2
-python main_realdata.py --activation-preprocessing none
+python run_clasp.py --activation-threshold 0.1 --activation-margin 2
+python run_clasp.py --activation-preprocessing none
 
 # label-learner preprocessing ablations
-python main_realdata.py --stage2-preprocessing rms
-python main_realdata.py --stage2-preprocessing none
+python run_clasp.py --stage2-preprocessing rms
+python run_clasp.py --stage2-preprocessing none
 
 # adaptive label-cardinality top-h decision fallback
-python main_realdata.py --decision top-h
+python run_clasp.py --decision top-h
 
 # optional periodic safety re-clustering
-python main_realdata.py --forced-recluster-interval 10000
+python run_clasp.py --forced-recluster-interval 10000
 
 # tune or disable ADWIN-driven full retraining
-python main_realdata.py --adwin-delta 0.001 --adwin-clock 16 --adwin-retrain-window-size 2000
+python run_clasp.py --adwin-delta 0.001 --adwin-clock 16 --adwin-retrain-window-size 2000
 # optionally respond to error decreases as well as increases
-python main_realdata.py --adwin-two-sided
-python main_realdata.py --disable-adwin
+python run_clasp.py --adwin-two-sided
+python run_clasp.py --disable-adwin
 ```
 
 The flat partition bypasses cluster selection and is the exact full-BR

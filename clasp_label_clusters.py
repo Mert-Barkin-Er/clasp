@@ -1,4 +1,4 @@
-"""Streaming label-dependency clustering for the two-stage ML-DynED design.
+"""Streaming label-dependency clustering for the two-stage CLASP design.
 
 The module deliberately does not depend on the prediction or ensemble code.  A
 caller supplies the revealed labels for each stream item and receives a

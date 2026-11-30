@@ -1,18 +1,18 @@
-"""Public facade for ML-DynED with logistic label-cluster activation."""
+"""Public facade for CLASP with logistic label-cluster activation."""
 from collections import deque
 from dataclasses import dataclass, replace
 
 import numpy as np
 
-from dyned_adwin import ADWINDetector
-from dyned_decision import AdaptiveTopH
-from dyned_label_clusters import (
+from clasp_adwin import ADWINDetector
+from clasp_decision import AdaptiveTopH
+from clasp_label_clusters import (
     LabelClusterConfig,
     LabelClusterManager,
     PermutationMatchedPartitionManager,
 )
-from dyned_score_thresholds import ScoreThresholdOptimizer
-from dyned_two_stage import (
+from clasp_score_thresholds import ScoreThresholdOptimizer
+from clasp_two_stage import (
     GateSelection,
     OnlineBinaryRelevance,
     OnlineClusterActivation,
@@ -22,7 +22,7 @@ from dyned_two_stage import (
 
 @dataclass(frozen=True)
 class TwoStageConfig:
-    """Tuning parameters for ML-DynED without feature micro-clusters."""
+    """Tuning parameters for CLASP without feature micro-clusters."""
 
     cooccurrence_decay: float = 0.005
     confidence: float = 0.05
@@ -108,10 +108,10 @@ def _json_safe(value):
     return value
 
 
-class TwoStageMLDynED:
+class TwoStageCLASP:
     """Streaming two-stage classifier with adaptive label partitions.
 
-    The familiar ``predict(x)`` then ``learn_one(x, y)`` workflow is
+    The ``predict_detailed(x)`` then ``learn_one(x, y)`` workflow is
     preserved. Online logistic models activate label clusters without using
     feature micro-clusters; only activated clusters are scored, and only truly
     active clusters train their binary-relevance label models.
