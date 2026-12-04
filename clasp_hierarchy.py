@@ -109,14 +109,6 @@ def _json_safe(value):
 
 
 class TwoStageCLASP:
-    """Streaming two-stage classifier with adaptive label partitions.
-
-    The ``predict_detailed(x)`` then ``learn_one(x, y)`` workflow is
-    preserved. Online logistic models activate label clusters without using
-    feature micro-clusters; only activated clusters are scored, and only truly
-    active clusters train their binary-relevance label models.
-    """
-
     ARCHITECTURE_VERSION = "no_feature_clusters_v4_classifier_only_adwin"
 
     def __init__(self, n_labels, config=None, **overrides):
@@ -513,11 +505,6 @@ class TwoStageCLASP:
         retained = self._trim_adwin_buffer(retained_width)
         preserved_partition = self.partition
 
-        # ADWIN observes predictive loss, not label-dependency structure.
-        # Rebuild both classifier stages and their decision state from the
-        # retained window, but leave the partition manager and all of its
-        # affinity/trigger history intact.  Structural triggers remain solely
-        # responsible for changing the label partition.
         self.model = self._new_model(self.partition)
         self.threshold_optimizer = self._new_threshold_optimizer()
         self.top_h_tracker = self._new_top_h_tracker()
@@ -572,9 +559,6 @@ class TwoStageCLASP:
         self._adwin_raw_change_count += 1
         after_estimate = float(self._adwin_detector.estimation)
         retained_width = self._adwin_detector.width
-        # Compare the post-cut mean with the pre-update mean after accounting
-        # for the current observation.  Comparing directly with the old mean
-        # biases the direction test toward the newest loss value.
         pre_cut_estimate = (
             (before_estimate * before_width + loss) / (before_width + 1.0)
             if before_width > 0.0 else loss
@@ -627,10 +611,6 @@ class TwoStageCLASP:
             )
             self._seen_positive_labels.update(positive_labels)
 
-        # The accepted-alarm row is already present in the classifier replay,
-        # but its label vector must still update the preserved structural
-        # learner exactly once.  This also permits an independently justified
-        # structural trigger to change the partition on the same sample.
         manager_was_warmup = bool(
             self.partition_manager.diagnostics["warmup"]
         )

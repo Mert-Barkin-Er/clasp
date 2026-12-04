@@ -148,14 +148,6 @@ def run_experiment_realdata(
     metric_interval=None,
     metric_observer=None,
 ):
-    """Run full-stream test-then-train evaluation with bounded memory.
-
-    ``architecture="clasp"`` evaluates CLASP using ``selective_config()``
-    by default. A dict config overrides those defaults.
-    ``bucket_max`` and ``burn_in`` apply to the selective architecture only.
-    ``metric_interval`` and ``metric_observer`` stream performance checkpoints
-    with the same semantics as :func:`run_experiment_stream`.
-    """
     schema = inspect_arff_schema(arff_path)
     return run_experiment_stream(
         iter_arff_rows(arff_path, schema), dataset_name,
@@ -185,23 +177,6 @@ def run_experiment_stream(
     metric_interval=None,
     metric_observer=None,
 ):
-    """Evaluate numeric (features, labels) rows, predicting before learning.
-
-    An optional read-only ``model_observer(model)`` runs at initialization and
-    after each learned row, for streaming partition audits without retaining
-    examples. Its overhead is included in the reported elapsed time.
-
-    With ``metric_observer(checkpoint)`` and a positive ``metric_interval``,
-    emit cumulative and nonoverlapping-window metrics after each interval and
-    the final partial interval. Each dict contains every prequential metric,
-    total ``n_samples``, ``metric_scope``, and 1-based inclusive ``window_start``
-    and ``window_end`` with ``n_window_samples`` (the range covers the full
-    prefix for cumulative metrics). ``elapsed_seconds`` is wall time through
-    learning and metric evaluation, including earlier callback overhead. Both
-    scopes use the same prediction made before learning. History is delivered
-    only to the callback, never retained or added to the result. Without a
-    callback, history collection is disabled.
-    """
     architecture = _architecture_key(architecture)
     if architecture not in ARCHITECTURES:
         raise ValueError(

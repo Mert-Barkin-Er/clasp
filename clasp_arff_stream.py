@@ -189,10 +189,6 @@ def _raw_rows(path, n_attributes):
                         row[index] = value.strip()
             else:
                 row = next(csv.reader([line], skipinitialspace=True))
-                # Some stream generators terminate dense ARFF rows with a
-                # comma.  csv.reader represents that delimiter as one
-                # additional empty field even though the ARFF header does
-                # not declare another attribute.
                 if (
                     line.endswith(",")
                     and len(row) == n_attributes + 1
