@@ -1,27 +1,3 @@
-"""CLASP performs selective prediction and training with adaptive label clusters.
-
-This module builds on the two-stage classifier without modifying it.  Every
-class subclasses the existing implementation and changes only what prevented
-cluster gating from saving work:
-
-1. Singleton bypass.  A singleton cluster has no activator; its label model is
-   scored and trained on every row, exactly as in flat binary relevance.
-2. Admitted-cluster training.  A label model in a multi-label cluster trains on
-   rows where its cluster is truly active or was admitted by the gate, so its
-   training rows match the rows it is applied to.
-3. Partition-stable scores.  With ``stage_coupling_gamma = 0`` the emitted
-   score of an admitted label is its own probability, so the threshold
-   calibration history stays valid across partition changes and is kept.
-4. Burn-in and warm start.  A cluster whose activator has fewer than
-   ``burn_in`` updates is always admitted, and a new activator may start from
-   its members' label models.
-5. Rare buckets.  Labels left as singletons are merged into buckets whenever
-   the expected per-row cost falls, so rarely active labels share one activator.
-
-``CLASP(n_labels)`` uses ``selective_config()``: gamma 0, a gate
-threshold of 0.1 without a top-r margin, and full re-clustering every 1000
-samples from undecayed co-occurrence statistics.
-"""
 from dataclasses import replace
 
 import numpy as np
@@ -60,14 +36,6 @@ def selective_config(**overrides):
 
 
 class BypassActivation(OnlineClusterActivation):
-    """Cluster activators without models for singleton clusters.
-
-    In a multi-cluster partition a singleton's activation target equals its
-    label's own target, so its slot in ``models`` is ``None`` and its score is
-    a constant one.  ``update_counts`` records how often each activator has
-    been trained, which the gate uses for burn-in.
-    """
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.models = [
@@ -159,11 +127,6 @@ class BypassActivation(OnlineClusterActivation):
 
 
 class SelectiveStage2(OnlineBinaryRelevance):
-    """Label models trained on truly active or gate-admitted clusters.
-
-    Singleton clusters and the flat partition train on every row.
-    """
-
     def train(self, x, y, partition, admitted=()):
         normalized = normalize_partition(partition, self.n_labels)
         raw = _as_feature_vector(x, self.n_features)
@@ -198,13 +161,6 @@ class SelectiveStage2(OnlineBinaryRelevance):
 
 
 class SelectiveTwoStageModel(TwoStageLabelClusterModel):
-    """Gate multi-label clusters only; singleton labels are always scored.
-
-    ``score`` remembers which clusters it admitted so the following ``train``
-    call can train their label models.  That link is transient: it is consumed
-    by ``train`` and cleared on every partition change.
-    """
-
     def __init__(self, *args, burn_in=0, warm_start=False,
                  train_on_admitted=True, **kwargs):
         super().__init__(*args, **kwargs)
@@ -367,17 +323,6 @@ class SelectiveTwoStageModel(TwoStageLabelClusterModel):
 
 
 class BucketingManager(LabelClusterManager):
-    """Merge singleton labels into rare buckets when that lowers expected cost.
-
-    Per-row cost under selective scoring and training: a singleton costs one
-    model; a cluster of ``m >= 2`` labels costs one activator plus ``m`` models
-    whenever it is admitted.  With ``S`` the summed label frequencies of a
-    bucket (an upper bound on how often it is active), adding a label of
-    frequency ``p`` pays off when ``2 (S + p) < 1`` for the second member and
-    ``S + (m + 1) p < 1`` for later ones.  Labels join rarest first, so
-    frequent labels stay singletons.
-    """
-
     def __init__(self, *args, bucket_max=16, **kwargs):
         super().__init__(*args, **kwargs)
         self.bucket_max = int(bucket_max)
@@ -426,13 +371,6 @@ class BucketingManager(LabelClusterManager):
 
 
 class CLASP(TwoStageCLASP):
-    """Streaming two-stage classifier whose label clusters save work.
-
-    The ``predict_detailed(x)`` then ``learn_one(x, y)`` workflow and the diagnostics
-    are those of :class:`TwoStageCLASP`.  ``config=None`` selects
-    :func:`selective_config`.  ``bucket_max < 2`` disables rare buckets.
-    """
-
     ARCHITECTURE_VERSION = "selective_clasp_v1_bypass_admitted_training_rare_buckets"
 
     def __init__(self, n_labels, config=None, burn_in=50, warm_start=True,
@@ -541,8 +479,6 @@ class CLASP(TwoStageCLASP):
             preserve_gate_history=stable_majority,
         )
         self.partition_version += 1
-        # Scores depend on the partition only through the activation factor,
-        # so the calibration history survives exactly when gamma is zero.
         keep_history = (
             self._keep_calibration
             and self.config.stage_coupling_gamma == 0.0

@@ -1,12 +1,3 @@
-"""Online predictors used by the adaptive label-partition model.
-
-``TwoStageLabelClusterModel`` uses one online logistic activator per label
-cluster, then scores only the conditional binary-relevance models inside the
-activated clusters.
-
-All public prediction methods are read-only. Labels are zero-based.
-"""
-
 import math
 import copy
 from dataclasses import dataclass
@@ -69,12 +60,6 @@ def label_to_cluster(partition: Sequence[Sequence[int]],
 
 
 def positive_label_mask(y: Iterable[int], n_labels: int) -> np.ndarray:
-    """Normalize a dense binary target or an iterable of positive indices.
-
-    A set is always interpreted as label indices.  Other one-dimensional
-    inputs of length ``n_labels`` containing only zero/one values are treated
-    as dense indicators; all remaining iterables are treated as indices.
-    """
     if isinstance(y, (set, frozenset)):
         indices = list(y)
         dense = None
@@ -183,15 +168,6 @@ def _predict_probability(model: Any, x: np.ndarray, name: str) -> float:
 
 
 class OnlineRMSScaler:
-    """Stable, sparse-safe online feature scaling for stage 2.
-
-    Scaling divides each coordinate by its historical root-mean-square value
-    without subtracting a mean, so exact zeros remain zeros.  With the default
-    zero decay, statistics are cumulative and move increasingly slowly.  A
-    finite output clip prevents a newly active rare feature from producing an
-    unbounded first gradient.
-    """
-
     def __init__(self, n_features: Optional[int] = None,
                  decay_rate: float = 0.0,
                  scale_floor: float = 0.01,
@@ -218,8 +194,6 @@ class OnlineRMSScaler:
             None if clip_value is None else float(clip_value)
         )
         self.weight = 0.0
-        # Per-feature Blue-style scaled sum of squares. This avoids overflow
-        # from x*x even when x itself is finite and very large.
         self.feature_scale = None  # type: Optional[np.ndarray]
         self.scaled_sum_sq = None  # type: Optional[np.ndarray]
         self.last_timestamp = None  # type: Optional[int]
@@ -245,8 +219,6 @@ class OnlineRMSScaler:
         delta = int(timestamp) - self.last_timestamp
         if delta < 0:
             raise ValueError("timestamps must be non-decreasing")
-        # Compute the square-root decay directly. Squaring it may underflow
-        # for the weight while the decayed magnitude is still representable.
         root_factor = 2.0 ** (-0.5 * self.decay_rate * delta)
         return root_factor * root_factor, root_factor
 
@@ -256,10 +228,6 @@ class OnlineRMSScaler:
                 self.feature_scale is None or self.scaled_sum_sq is None):
             transformed = vector.copy()
         else:
-            # The normalized value can exceed one after lazy decay because
-            # the reference scale shrinks by sqrt(decay) while the matching
-            # normalized sum remains unchanged.  Its product with the
-            # reference still equals the true weighted RMS.
             normalized_mean_square = np.maximum(
                 self.scaled_sum_sq / self.weight, 0.0
             )
@@ -278,10 +246,6 @@ class OnlineRMSScaler:
         numeric_timestamp = _strict_integer(timestamp, "timestamp")
         factor, root_factor = self._decay_factors(numeric_timestamp)
         self.weight *= factor
-        # Decay the reference scale instead of the normalized sum.  Both
-        # representations are algebraically equivalent, but shrinking the
-        # reference lets a later, much smaller observation regain numerical
-        # resolution after old extreme values have faded away.
         self.feature_scale *= root_factor
 
         magnitude = np.abs(vector)
@@ -304,22 +268,6 @@ class OnlineRMSScaler:
 
 
 class OnlineSparseRMSScaler(OnlineRMSScaler):
-    """RMS scaling with sparse canonicalization for binary coordinates.
-
-    A binary attribute can encode its common/absent category as either zero or
-    one.  Ordinary no-centering scaling is sparse-safe only in the first case.
-    This scaler freezes each coordinate's first observed binary category as a
-    stable zero reference before applying an RMS scale to later mismatches.
-    Thus conventional sparse zeros remain zero, while inverted encodings such
-    as ``YES=0, NO=1`` are made sparse instead of producing a dense wall of
-    ones.  Freezing the reference avoids changing the meaning of already
-    learned coefficients when a running category frequency crosses 50%.
-
-    Features stop using modal canonicalization as soon as a non-binary value
-    is observed; their raw RMS history has been maintained in parallel, so the
-    fallback is immediate and does not require a reset.
-    """
-
     def __init__(self, n_features: Optional[int] = None,
                  decay_rate: float = 0.0,
                  scale_floor: float = 0.01,
@@ -356,9 +304,6 @@ class OnlineSparseRMSScaler(OnlineRMSScaler):
                 reference is None or mismatch_mass is None):
             return transformed
 
-        # A newly non-binary value uses the raw RMS path immediately.  The
-        # permanent state transition is materialized only in update(), keeping
-        # prediction read-only.
         current_is_binary = (vector == 0.0) | (vector == 1.0)
         modal = binary_seen & current_is_binary
         if not np.any(modal):
@@ -511,8 +456,6 @@ class GateWidthTracker:
             raise ValueError("n_clusters must be positive")
         if active_cluster_count < 0 or active_cluster_count > n_clusters:
             raise ValueError("active_cluster_count is outside [0, n_clusters]")
-        # A fraction has the stable [0, 1] range needed to carry evidence
-        # across changes in the number of clusters.
         self.mean_tracker.update(
             float(active_cluster_count) / float(n_clusters), timestamp
         )
@@ -647,14 +590,6 @@ class OnlineLogisticRegression:
 
 
 class OnlineClusterActivation:
-    """Online logistic meta-label models for the current label partition.
-
-    Each label cluster has one binary activator trained on every stream row.
-    Its target is one exactly when any label in that cluster is positive.
-    Feature preprocessing is shared across activators and is independent from
-    the conditional label learners.
-    """
-
     def __init__(
             self, n_labels: int,
             partition: Optional[Sequence[Sequence[int]]] = None,
@@ -984,14 +919,6 @@ class TwoStagePrediction:
 
 
 class TwoStageLabelClusterModel:
-    """Activate label clusters, then score only their conditional BR models.
-
-    Label partitions are supplied by the independent label-clustering layer.
-    This model never creates or queries feature micro-clusters: one online
-    logistic meta-label learner estimates whether each current label cluster
-    is active, and the gate limits binary-relevance scoring to those clusters.
-    """
-
     def __init__(
             self, n_labels: int,
             partition: Optional[Sequence[Sequence[int]]] = None,
@@ -1096,8 +1023,6 @@ class TwoStageLabelClusterModel:
               partition: Sequence[Sequence[int]]) -> Dict[str, Any]:
         """Train all activators and BR learners in true-active clusters."""
         normalized = self._read_partition(partition)
-        # Normalize once so one-shot iterables cannot be consumed by the
-        # activation layer before the conditional BR layer sees them.
         labels = positive_label_mask(y, self.n_labels)
         activation_update = self.activation.train(x, labels, normalized)
         stage2_update = self.stage2.train(x, labels, normalized)

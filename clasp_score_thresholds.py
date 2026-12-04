@@ -1,9 +1,3 @@
-"""Prequential threshold adaptation for the two-stage classifier.
-
-This component stores the combined scores that were actually emitted before
-each training update. It therefore never re-scores old samples with a newer
-partition or model state.
-"""
 from collections import deque
 
 import numpy as np
@@ -21,12 +15,6 @@ def _safe_divide(numerator, denominator):
 
 
 class ScoreThresholdOptimizer:
-    """Windowed global-grid and per-label threshold optimization.
-
-    The optimization target is mean example-based F-beta with a recall-safety
-    constraint.
-    """
-
     def __init__(self, n_labels, fbeta=0.5, history_size=500,
                  min_samples=100, update_frequency=500,
                  recall_floor_fraction=0.5, initial_threshold=0.5,

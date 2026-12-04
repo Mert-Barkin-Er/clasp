@@ -7,12 +7,6 @@ from clasp_two_stage import DecayedMean
 
 
 class AdaptiveTopH:
-    """Bounded decayed-Hoeffding label-cardinality top-h decision.
-
-    Cardinality is tracked as a fraction in [0, 1]. Ties are resolved by
-    ascending label index, so prediction is deterministic.
-    """
-
     def __init__(self, n_labels, decay_rate=0.001, confidence=0.05,
                  initial_cardinality=1):
         labels = float(n_labels)

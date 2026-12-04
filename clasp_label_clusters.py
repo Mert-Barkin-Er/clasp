@@ -1,15 +1,3 @@
-"""Streaming label-dependency clustering for the two-stage CLASP design.
-
-The module deliberately does not depend on the prediction or ensemble code.  A
-caller supplies the revealed labels for each stream item and receives a
-``PartitionChangeEvent`` whenever the label partition actually changes.  The
-event contains enough information for callers to migrate cluster-level state
-and notify per-label learners whose conditioning event changed.
-
-NetworkX provides Louvain clustering. A deterministic greedy-modularity
-implementation is available as an explicit clustering method.
-"""
-
 from __future__ import annotations
 
 import math
@@ -26,14 +14,6 @@ PartitionSnapshot = Tuple[Tuple[int, Tuple[int, ...]], ...]
 
 @dataclass(frozen=True)
 class PartitionChangeEvent:
-    """Structured description of an applied partition change.
-
-    ``moved_labels`` contains labels whose stable cluster ID changed.
-    ``conditioning_changed_labels`` is deliberately broader: it also contains
-    labels that retained an ID while their cluster gained or lost peers.  The
-    latter is the safest set to pass to a learner drift-response hook.
-    """
-
     sample_index: int
     reason: str
     old_partition: PartitionSnapshot
@@ -78,13 +58,6 @@ class LabelClusterConfig:
     nursery_min_label_mass: Optional[float] = None
 
 class WeightedHoeffdingMean:
-    """Exponentially weighted mean with a one-sided Hoeffding trigger.
-
-    Decay is applied only when a contributing observation arrives.  A gap of
-    ``d`` stream samples multiplies the value and weight sums by
-    ``2**(-decay_rate*d)`` and the squared-weight sum by its square.
-    """
-
     def __init__(
         self,
         decay_rate: float,
@@ -217,8 +190,6 @@ class LazyDecayedCooccurrence:
 
     @property
     def affinities(self) -> np.ndarray:
-        # The shared scale cancels from C_ij / sqrt(N_i N_j), so the raw
-        # scaled representation is both faster and numerically more accurate.
         denominator = np.sqrt(
             self._marginal_mass[:, None] * self._marginal_mass[None, :]
         )
@@ -439,19 +410,6 @@ def _balanced_kmeans_parts(
 
 
 class LabelClusterManager:
-    """Own the streaming label partition and its statistically bounded triggers.
-
-    Parameters
-    ----------
-    n_labels:
-        Fixed label universe, addressed by zero-based integer indices.
-    config:
-        Optional :class:`LabelClusterConfig`.
-    initial_partition:
-        Optional iterable of label-index iterables.  Supplying one bypasses the
-        flat warm-up partition and is useful when restoring prior state.
-    """
-
     def __init__(
         self,
         n_labels: int,
@@ -523,18 +481,6 @@ class LabelClusterManager:
         return cluster_id
 
     def reset_for_drift(self) -> None:
-        """Discard learned affinities while preserving lifetime diagnostics.
-
-        Explicit full structural retraining may replay only examples retained
-        by an external adaptive window. Such a replay must not mix those
-        examples with label co-occurrences or trigger baselines from the
-        discarded concept. This standalone utility therefore restores the
-        manager's learning state to the same flat starting point used at
-        construction, while keeping lifetime diagnostics and monotonically
-        increasing cluster IDs intact. Normal ADWIN predictor responses do
-        not call this method.
-        """
-
         self.cooccurrence = LazyDecayedCooccurrence(
             n_labels=self.n_labels, decay_rate=self.config.decay_rate
         )
@@ -564,15 +510,6 @@ class LabelClusterManager:
     def retrain_from_window(
         self, observations: Iterable[Tuple[Iterable[int], int]]
     ) -> Optional[PartitionChangeEvent]:
-        """Rebuild label affinities and one final partition from a window.
-
-        The retained observations are ingested without running online drift
-        triggers on replayed history.  This avoids counting internal replay
-        transitions as fresh structural alarms.  Adaptive and frozen modes
-        finish with one clustering pass; flat mode intentionally keeps its
-        single-cluster ablation invariant.
-        """
-
         self.reset_for_drift()
         last_sample_index: Optional[int] = None
         for y, sample_index in observations:
@@ -648,13 +585,6 @@ class LabelClusterManager:
     def update(
         self, y: Iterable[int], sample_index: int
     ) -> Optional[PartitionChangeEvent]:
-        """Consume revealed labels and optionally return a repartition event.
-
-        ``y`` may be a set/iterable of label indices or a length-``n_labels``
-        binary indicator vector.  Stream sample indices must strictly increase;
-        gaps are allowed and are reflected in every decay calculation.
-        """
-
         sample_index = int(sample_index)
         if self._first_sample_index is None:
             self._first_sample_index = sample_index
@@ -662,8 +592,6 @@ class LabelClusterManager:
         was_warmup = self._warmup
         self.cooccurrence.update(labels, sample_index)
         if was_warmup:
-            # Labels observed during the initial evidence-gathering phase are
-            # part of the declared universe, not late-arrival nursery labels.
             self._nursery_labels.difference_update(labels)
         elif self._nursery_labels:
             masses = self.cooccurrence.marginal_mass
@@ -703,8 +631,6 @@ class LabelClusterManager:
                     reason="warmup_complete",
                     reset_on_no_change=True,
                 )
-                # A no-op first clustering still starts a fresh normal-mode
-                # cooldown for cohesion under the selected partition.
                 if event is None:
                     self._reset_all_cohesion(sample_index)
             elif self._forced_recluster_due(sample_index):
@@ -1040,9 +966,6 @@ class LabelClusterManager:
         carried = set(preserved)
         if reason not in {"warmup_complete", "cohesion_split"}:
             for old_index, new_index in assigned_pairs:
-                # The matched successor retains at least half of the old
-                # cluster, so its cohesion evidence remains representative of
-                # the stable majority and can continue without a cold reset.
                 overlap_size = int(overlap[old_index, new_index])
                 if (
                     2 * overlap_size > len(old_sets[old_index])
@@ -1188,19 +1111,6 @@ class LabelClusterManager:
 
 
 class PermutationMatchedPartitionManager:
-    """Random groups with the learned reference's exact sizes and schedule.
-
-    The reference consumes the original revealed labels and owns all affinity
-    and trigger state. A single seeded permutation is applied to its final
-    partitions, after size repairs and any rare-label bucketing. Keeping that
-    permutation fixed also preserves cluster overlaps across changes, without
-    introducing additional reshuffling or migration events.
-
-    Trigger and nursery diagnostics describe the learned reference, not the
-    permuted groups. This is a controlled comparison of group membership; the
-    random groups deliberately do not choose their own adaptation schedule.
-    """
-
     def __init__(self, reference: LabelClusterManager, seed: int) -> None:
         if isinstance(reference, PermutationMatchedPartitionManager):
             raise ValueError("A permutation-matched manager cannot be nested")
