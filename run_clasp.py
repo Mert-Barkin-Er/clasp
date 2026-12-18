@@ -61,7 +61,7 @@ def _positive_integer_or_none(value: Any, name: str) -> Optional[int]:
 
 def experiment_variant(config: CLASPConfig) -> str:
     if config.partition_mode == "flat":
-        part = "flat-global-fm" if config.use_mech_a2 else "flat-br"
+        part = "flat-br"
     elif config.random_label_clusters:
         part = "random-clusters"
     elif config.partition_mode == "frozen":
@@ -69,13 +69,11 @@ def experiment_variant(config: CLASPConfig) -> str:
     else:
         part = "adaptive-clusters"
     a1 = "a1-on" if (config.use_mech_a1 and config.partition_mode != "flat") else "a1-off"
-    a2 = "a2-on" if config.use_mech_a2 else "a2-off"
     return (
-        "clasp-v2_%s_%s_%s_opt-%s_cal-%s_drift-%s_buck-%s_dq-%s_seed%d"
+        "clasp-v2_%s_%s_opt-%s_cal-%s_drift-%s_buck-%s_dq-%s_seed%d"
         % (
             part,
             a1,
-            a2,
             config.opt_mode,
             config.cal_mode,
             config.drift_mode,
@@ -370,7 +368,6 @@ def run_experiment_stream(
             "bucket_max": model.config.bucket_max,
             "burn_in": model.config.burn_in,
             "use_mech_a1": bool(v2["use_mech_a1"]),
-            "use_mech_a2": bool(v2["use_mech_a2"]),
             "diag_quad_mode": model.config.diag_quad_mode,
             "loss_mode": model.config.loss_mode,
             "threshold_history_observations": thresholds["history_size"],
@@ -453,7 +450,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--flat-br",
         action="store_true",
-        help="Shortcut for confounder-free matched BR_AdaNorm (flat, A1 off, A2 off).",
+        help="Shortcut for confounder-free matched BR_AdaNorm (flat, A1 off).",
     )
     parser.add_argument(
         "--random-label-clusters",
@@ -480,22 +477,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Disable Pillar 1 (Mech A1 community activator-logit sharing).",
     )
     parser.add_argument(
-        "--disable-mech-a2",
-        action="store_true",
-        help="Disable Pillar 2 (Mech A2 self-gated Cluster_QuadFM).",
-    )
-    parser.add_argument(
-        "--disable-fm-gate",
-        action="store_true",
-        help="Disable online relative log-loss gate beta_fm (force beta_fm=1).",
-    )
-    parser.add_argument(
-        "--fm-rank",
-        type=int,
-        default=None,
-        help="Override Cluster_QuadFM rank R (default: 8 if diag_quad else 4).",
-    )
-    parser.add_argument(
         "--diag-quad-mode",
         choices=("auto", "on", "off"),
         default="auto",
@@ -505,9 +486,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     # --- Bucketing, gating, calibration & drift ---
     parser.add_argument(
         "--bucketing-mode",
-        choices=("aligned", "freq_v1", "none"),
-        default="aligned",
-        help="Rare-label bucketing mode (default: aligned).",
+        choices=("freq", "none"),
+        default="freq",
+        help="Rare-label bucketing mode (default: freq).",
     )
     parser.add_argument(
         "--bucket-max",
@@ -535,21 +516,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--disable-transfer",
         action="store_true",
         help="Disable debiased Jaccard softmax-OR activator transfer.",
-    )
-    parser.add_argument(
-        "--disable-top-r",
-        action="store_true",
-        help="Disable top-r_t union admission in the gate.",
-    )
-    parser.add_argument(
-        "--disable-tau-g",
-        action="store_true",
-        help="Disable tau_g threshold admission in the gate.",
-    )
-    parser.add_argument(
-        "--disable-eb-rt",
-        action="store_true",
-        help="Use legacy Hoeffding mean r_t instead of EB-CDF quantile r_t.",
     )
     parser.add_argument(
         "--coupled-scores",
@@ -626,9 +592,6 @@ def config_from_args(args: argparse.Namespace) -> CLASPConfig:
         partition_mode=args.partition_mode,
         random_label_clusters=args.random_label_clusters,
         use_mech_a1=not args.disable_mech_a1,
-        use_mech_a2=not args.disable_mech_a2,
-        use_fm_gate=not args.disable_fm_gate,
-        fm_rank=args.fm_rank,
         diag_quad_mode=args.diag_quad_mode,
         use_dormant=not args.disable_dormant,
         bucketing_mode=args.bucketing_mode,
@@ -638,9 +601,6 @@ def config_from_args(args: argparse.Namespace) -> CLASPConfig:
         opt_mode=args.opt_mode,
         loss_mode=args.loss_mode,
         lambda_co=args.cooccurrence_decay,
-        use_eb_rt=not args.disable_eb_rt,
-        use_top_r=not args.disable_top_r,
-        use_tau_g=not args.disable_tau_g,
         coupled_scores=args.coupled_scores,
         admitted_only_stage1=args.admitted_only_stage1,
         use_transfer=not args.disable_transfer,
@@ -765,7 +725,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(
         f"{'Dataset':<18} {'S.Acc':>7} {'H.Loss':>7} {'Ex.F1':>7} "
         f"{'Mi.F1':>7} {'Ma.F1':>7} {'GateC':>7} {'Score':>7} "
-        f"{'BetaFM':>7} {'Drift':>6} {'MaxMs':>7} {'Elapsed':>11}"
+        f"{'Gated':>7} {'Drift':>6} {'MaxMs':>7} {'Elapsed':>11}"
     )
     print("-" * 140)
     for _, row in results_df.iterrows():
@@ -775,7 +735,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             f"{row['micro_f1']:>7.4f} {row['macro_f1']:>7.4f} "
             f"{row['gate_recall_cluster']:>7.4f} "
             f"{row['live_scoring_fraction_of_flat']:>7.4f} "
-            f"{row['mean_beta_fm']:>7.3f} {int(row['adwin_drift_count']):>6d} "
+            f"{row['pct_stream_gated']:>7.3f} {int(row['adwin_drift_count']):>6d} "
             f"{row['max_step_ms']:>7.2f} "
             f"{format_duration(row['duration_seconds']):>11}"
         )
@@ -788,7 +748,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         f"{results_df['macro_f1'].mean():>7.4f} "
         f"{results_df['gate_recall_cluster'].mean():>7.4f} "
         f"{results_df['live_scoring_fraction_of_flat'].mean():>7.4f} "
-        f"{results_df['mean_beta_fm'].mean():>7.3f} "
+        f"{results_df['pct_stream_gated'].mean():>7.3f} "
         f"{results_df['adwin_drift_count'].mean():>6.1f} "
         f"{results_df['max_step_ms'].mean():>7.2f} "
         f"{format_duration(results_df['duration_seconds'].mean()):>11}"

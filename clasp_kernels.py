@@ -3,9 +3,9 @@
 Uses packed 2D state blocks so each prequential step executes in 2 Numba calls:
   1. ``step_predict_nb``: finiteness + RMS scaling + diag_quad + ungated/gated predict
   2. ``step_learn_nb``: y validation + local-F1 + in-kernel ADWIN + weight update +
-     scaler + co-occurrence + EB gate width + admission monitor
-Plus compiled FM (``fm_apply_nb``, ``fm_update_full_nb``), local drift replay
-(``single_cluster_replay_nb``), CSR Louvain, and Numba k-means++.
+     scaler + co-occurrence + structural/admission monitors
+Plus local drift replay (``single_cluster_replay_nb``), histogram calibration
+(``calibrate_nb``), CSR Louvain, and Numba k-means++.
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from numba import njit
 # Packed 2D state row indices (single source of truth shared with clasp_model)
 # ---------------------------------------------------------------------------
 LF_ALPHA, LF_Z, LF_G, LF_B, LF_ASH, LF_GSH = 0, 1, 2, 3, 4, 5
-LF_DOTS, LF_ZLIN, LF_PRAW, LF_GSCORE, LF_STEP, LF_NTILDE, LF_THETA = 6, 7, 8, 9, 10, 11, 12
-N_LF = 13
+LF_DOTS, LF_PRAW, LF_GSCORE, LF_STEP, LF_NTILDE, LF_THETA = 6, 7, 8, 9, 10, 11
+N_LF = 12
 
 LI_PERM, LI_L2ORD, LI_PRED, LI_POS, LI_RPOS, LI_L2SLOT, LI_INVPERM = 0, 1, 2, 3, 4, 5, 6
 N_LI = 7
@@ -35,8 +35,8 @@ N_AF = 17
 AI_AGE, AI_MOBS, AI_ADMS, AI_POSS, AI_SP0, AI_SP1 = 0, 1, 2, 3, 4, 5
 N_AI = 6
 
-AB_COMM, AB_ADM, AB_PICK, AB_POSC = 0, 1, 2, 3
-N_AB = 4
+AB_COMM, AB_ADM, AB_POSC = 0, 1, 2
+N_AB = 3
 
 DF_EF, DF_ES, DF_ABS, DF_ABV, DF_ABT, DF_WTOT, DF_WVAR = 0, 1, 2, 3, 4, 5, 6
 N_DF = 7
@@ -49,15 +49,13 @@ ADW_CAP = 40
 SF_SCAL_Z, SF_SCAL_G, SF_SCAL_FL, SF_SCAL_CL = 0, 1, 2, 3
 SF_CAL_Z, SF_CAL_G = 4, 5
 SF_COOC_Z, SF_COOC_G, SF_COOC_W = 6, 7, 8
-SF_EB_Z, SF_EB_W1, SF_EB_W2, SF_EB_G, SF_EB_Q, SF_EB_LT = 9, 10, 11, 12, 13, 14
-SF_DENS_EMA = 15
-N_SF = 16
+SF_DENS_EMA = 9
+N_SF = 10
 
-SI_EB_NM, SI_EB_CAP, SI_EB_OBS, SI_EB_RT, SI_EB_KAP = 0, 1, 2, 3, 4
 SI_ADM_TICK, SI_CHK_INT, SI_NK, SI_NDORM, SI_NAW, SI_TIDX, SI_NPRED, SI_NPOSK, SI_RHEAD, SI_RLEN = (
-    5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9
 )
-N_SI = 15
+N_SI = 10
 
 # fparams / iparams indices
 FP_LRA, FP_LRL, FP_L2, FP_BETA, FP_EPS, FP_MUSH, FP_LTAUG, FP_MONG, FP_MONG2, FP_DLTLOC, FP_DLTDRF, FP_DLTMAR = (
@@ -65,31 +63,28 @@ FP_LRA, FP_LRL, FP_L2, FP_BETA, FP_EPS, FP_MUSH, FP_LTAUG, FP_MONG, FP_MONG2, FP
 )
 N_FP = 12
 
-IP_OPT, IP_LOSS, IP_BURN, IP_RCUR, IP_SSTART, IP_SEND, IP_FLAGS, IP_GBINS, IP_DRIFT = 0, 1, 2, 3, 4, 5, 6, 7, 8
-N_IP = 9
+IP_OPT, IP_LOSS, IP_BURN, IP_SSTART, IP_SEND, IP_FLAGS, IP_GBINS, IP_DRIFT = 0, 1, 2, 3, 4, 5, 6, 7
+N_IP = 8
 
 # Bitmask flags in iparams[IP_FLAGS]
-FL_USE_TAUG = 1
-FL_USE_TOPR = 2
-FL_ACT_POSW = 4
-FL_MECH_A1 = 8
-FL_COUPLED = 16
-FL_DO_CAL = 32
-FL_MULTI_DORM = 64
-FL_ADM_ONLY_S1 = 128
-FL_DO_EMA_MON = 256
-FL_DIAG_QUAD = 512
-FL_CHECK_DQ = 1024
-FL_GATED = 2048
-FL_DENSE = 4096
-FL_DO_SCALER = 8192
-FL_DO_COOC = 16384
-FL_DENSE_PAIRS = 32768
-FL_TRACK_PAIRS = 65536
-FL_DO_EB = 131072
-FL_DO_STRUCT = 262144
-FL_DO_MISS_MON = 524288
-FL_FAST_UPD = 1048576
+FL_ACT_POSW = 1
+FL_MECH_A1 = 2
+FL_COUPLED = 4
+FL_DO_CAL = 8
+FL_MULTI_DORM = 16
+FL_ADM_ONLY_S1 = 32
+FL_DO_EMA_MON = 64
+FL_DIAG_QUAD = 128
+FL_CHECK_DQ = 256
+FL_GATED = 512
+FL_DENSE = 1024
+FL_DO_SCALER = 2048
+FL_DO_COOC = 4096
+FL_DENSE_PAIRS = 8192
+FL_TRACK_PAIRS = 16384
+FL_DO_STRUCT = 32768
+FL_DO_MISS_MON = 65536
+FL_FAST_UPD = 131072
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +418,6 @@ def _predict_ungated_inner(
         else:
             dot = lbl_f[LF_DOTS, p]
         z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
-        lbl_f[LF_ZLIN, ell] = z
         pr = _sig(z)
         lbl_f[LF_PRAW, ell] = pr
         po = _sig(z - math.log(_cb_wpos(pi_hat[ell]))) if loss_mode == 1 else pr
@@ -446,12 +440,10 @@ def _predict_gated_inner(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray,
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int]:
     fl = int(iparams[IP_FLAGS])
     is_dense = (fl & FL_DENSE) != 0
     use_dq = (fl & FL_DIAG_QUAD) != 0
-    use_tau_g = (fl & FL_USE_TAUG) != 0
-    use_top_r = (fl & FL_USE_TOPR) != 0
     act_pos_w = (fl & FL_ACT_POSW) != 0
     use_a1 = (fl & FL_MECH_A1) != 0
     coupled = (fl & FL_COUPLED) != 0
@@ -459,13 +451,11 @@ def _predict_gated_inner(
     logit_tau_g = fparams[FP_LTAUG]
     loss_mode = int(iparams[IP_LOSS])
     burn_in = int(iparams[IP_BURN])
-    r_cur = int(iparams[IP_RCUR])
     sing_start = int(iparams[IP_SSTART])
     sing_end = int(iparams[IP_SEND])
 
     L = lbl_f.shape[1]
     n_m = act_f.shape[1]
-    unique_topr = 0
     n_adm = 0
     r_psi = 1 if use_dq else 0
     r_nz = 3 if use_dq else 2
@@ -500,28 +490,12 @@ def _predict_gated_inner(
             ug = u_deb if act_pos_w else u
             act_f[AF_UGAT, s] = ug
             stage1_out[s] = _sig(ug) if coupled else st
-            act_b[AB_ADM, s] = 1 if ((act_i[AI_AGE, s] < burn_in) or (use_tau_g and ug >= logit_tau_g)) else 0
-            act_b[AB_PICK, s] = 0
-
-        if use_top_r and r_cur > 0:
-            k_top = r_cur if r_cur < n_m else n_m
-            for _ in range(k_top):
-                best_s = -1
-                best_v = -1e300
-                for s in range(n_m):
-                    if act_b[AB_PICK, s] == 0 and act_f[AF_UGAT, s] > best_v:
-                        best_v = act_f[AF_UGAT, s]
-                        best_s = s
-                if best_s >= 0:
-                    act_b[AB_PICK, best_s] = 1
-                    if act_b[AB_ADM, best_s] == 0:
-                        act_b[AB_ADM, best_s] = 1
-                        unique_topr += 1
-
-        for s in range(n_m):
-            if act_b[AB_ADM, s] == 1:
+            if act_i[AI_AGE, s] < burn_in or ug >= logit_tau_g:
+                act_b[AB_ADM, s] = 1
                 act_i[AI_ADMS, n_adm] = s
                 n_adm += 1
+            else:
+                act_b[AB_ADM, s] = 0
 
     for k in range(n_m, stage1_out.shape[0]):
         stage1_out[k] = 1.0
@@ -592,7 +566,6 @@ def _predict_gated_inner(
             z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
             if is_comm:
                 z += lbl_f[LF_ASH, ell] * h_s
-            lbl_f[LF_ZLIN, ell] = z
             pr = _sig(z)
             lbl_f[LF_PRAW, ell] = pr
             po = _sig(z - math.log(_cb_wpos(pi_hat[ell]))) if loss_mode == 1 else pr
@@ -615,7 +588,6 @@ def _predict_gated_inner(
         else:
             dot = lbl_f[LF_DOTS, p]
         z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
-        lbl_f[LF_ZLIN, ell] = z
         pr = _sig(z)
         lbl_f[LF_PRAW, ell] = pr
         po = _sig(z - math.log(_cb_wpos(pi_hat[ell]))) if loss_mode == 1 else pr
@@ -626,7 +598,7 @@ def _predict_gated_inner(
             n_pred += 1
         n_scored += 1
 
-    return n_scored, n_pred, unique_topr, n_adm
+    return n_scored, n_pred, n_adm
 
 
 @njit(cache=True, fastmath=True)
@@ -637,7 +609,7 @@ def step_predict_nb(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
-) -> tuple[int, int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     fl = int(iparams[IP_FLAGS])
     use_dq = (fl & FL_DIAG_QUAD) != 0
     check_dq = (fl & FL_CHECK_DQ) != 0
@@ -645,7 +617,7 @@ def step_predict_nb(
         x, scaler_f, feat_f, feat_i, state_f[SF_SCAL_CL], use_dq, check_dq,
     )
     if n_nz_phi < 0:
-        return -1, 0, 0, 0, 0, 0, 0
+        return -1, 0, 0, 0, 0, 0
 
     d_psi = 2 * x.shape[0] if use_dq else x.shape[0]
     is_dense = (fl & FL_DENSE) != 0
@@ -664,14 +636,14 @@ def step_predict_nb(
             want_dense = ema >= 0.40
     state_f[SF_DENS_EMA] = ema
     if want_dense != is_dense:
-        return n_nz_phi, n_nz_psi, dq_cont, -2, 0, 0, 0
+        return n_nz_phi, n_nz_psi, dq_cont, -2, 0, 0
 
     if (fl & FL_GATED) != 0:
-        n_sc, n_pr, u_tr, n_adm = _predict_gated_inner(
+        n_sc, n_pr, n_adm = _predict_gated_inner(
             V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi, n_nz_psi,
             lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, cl_offsets, stage1_out, pi_hat, fparams, iparams,
         )
-        return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, u_tr, n_adm
+        return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, n_adm
 
     n_sc, n_pr = _predict_ungated_inner(
         V_R, V_T, feat_f, feat_i, n_nz_psi, is_dense, use_dq,
@@ -681,7 +653,7 @@ def step_predict_nb(
         stage1_out[k] = 1.0
     for s in range(act_b.shape[1]):
         act_b[AB_ADM, s] = 1
-    return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, 0, 0
+    return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, 0
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +667,7 @@ def _phase2_update_inner(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     adw_b: np.ndarray, drift_f: np.ndarray, drift_i: np.ndarray,
     cl_offsets: np.ndarray, pi_hat: np.ndarray,
-    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray, eb_pmf: np.ndarray,
+    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
     n_nz_phi: int, n_nz_psi: int, c_t: int, q_t: float,
 ) -> tuple[int, int, int, int, int, int, int, int, int]:
@@ -712,7 +684,6 @@ def _phase2_update_inner(
     do_cooc = (fl & FL_DO_COOC) != 0
     use_dense_pairs = (fl & FL_DENSE_PAIRS) != 0
     track_pairs = (fl & FL_TRACK_PAIRS) != 0
-    do_eb = (fl & FL_DO_EB) != 0
     do_struct = (fl & FL_DO_STRUCT) != 0
     do_miss_mon = (fl & FL_DO_MISS_MON) != 0
 
@@ -1156,61 +1127,6 @@ def _phase2_update_inner(
                     for j in range(i + 1, c_t):
                         D_mat[u, lbl_i[LI_POS, j]] += cz
 
-    # EB quantile gate width r_t update (in-kernel, zero alloc)
-    if do_eb and state_i[SI_EB_NM] > 0:
-        eg = state_f[SF_EB_G]
-        ez = state_f[SF_EB_Z] / eg
-        eb_cap = int(state_i[SI_EB_CAP])
-        if ez > 1e100:
-            inv = 1.0 / ez
-            for k in range(eb_cap + 1):
-                eb_pmf[k] *= inv
-            ez = 1.0
-        state_f[SF_EB_Z] = ez
-        idx_m = n_pos_m if n_pos_m < eb_cap else eb_cap
-        eb_pmf[idx_m] += ez
-        w1 = eg * state_f[SF_EB_W1] + 1.0
-        w2 = (eg * eg) * state_f[SF_EB_W2] + 1.0
-        state_f[SF_EB_W1] = w1
-        state_f[SF_EB_W2] = w2
-        obs = state_i[SI_EB_OBS] + 1
-        state_i[SI_EB_OBS] = obs
-        if (obs & 15) == 0:
-            n_eff = (w1 * w1) / (w2 if w2 > 1e-12 else 1e-12)
-            if n_eff >= 30.0:
-                inv_den = 1.0 / (w1 * ez if w1 * ez > 1e-12 else 1e-12)
-                lt = state_f[SF_EB_LT]
-                q_val = state_f[SF_EB_Q]
-                c2 = (7.0 * lt) / (3.0 * (n_eff - 1.0 if n_eff > 2.0 else 1.0))
-                r_cur = int(state_i[SI_EB_RT])
-                r_idx_c = r_cur if r_cur < eb_cap else eb_cap
-                p_idx_c = (r_cur - 1) if (r_cur - 1) < eb_cap else eb_cap
-                acc = 0.0
-                f_r = 0.0
-                f_p = 0.0
-                q_hat = int(state_i[SI_EB_NM])
-                found_q = False
-                for k in range(eb_cap + 1):
-                    acc += eb_pmf[k]
-                    ck = acc * inv_den
-                    if k == r_idx_c:
-                        f_r = ck
-                    if r_cur > 1 and k == p_idx_c:
-                        f_p = ck
-                    if (not found_q) and k >= 1 and ck >= q_val:
-                        q_hat = k
-                        found_q = True
-                fc = 1.0 if f_r > 1.0 else (0.0 if f_r < 0.0 else f_r)
-                need_up = (f_r + math.sqrt(2.0 * max(0.0, fc * (1.0 - fc)) * lt / n_eff) + c2) < q_val
-                need_down = False
-                if r_cur > 1:
-                    fp = 1.0 if f_p > 1.0 else (0.0 if f_p < 0.0 else f_p)
-                    need_down = (f_p - math.sqrt(2.0 * max(0.0, fp * (1.0 - fp)) * lt / n_eff) - c2) > q_val
-                if need_up or need_down:
-                    nr = q_hat + int(state_i[SI_EB_KAP])
-                    eb_nm = int(state_i[SI_EB_NM])
-                    state_i[SI_EB_RT] = 1 if nr < 1 else (eb_nm if nr > eb_nm else nr)
-
     # In-kernel Structural ADWIN + Miss ADWIN + Periodic BatchEBMonitor check!
     n_alarm_struct = 0
     n_bad_adm = 0
@@ -1281,7 +1197,7 @@ def step_learn_nb(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     adw_b: np.ndarray, drift_f: np.ndarray, drift_i: np.ndarray,
     cl_offsets: np.ndarray, pi_hat: np.ndarray,
-    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray, eb_pmf: np.ndarray,
+    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
     ring_f: np.ndarray, ring_i: np.ndarray, ring_cap_fi: int,
     n_nz_phi: int, n_nz_psi: int,
@@ -1417,7 +1333,7 @@ def step_learn_nb(
     au, lu, npm, nh, nadm, aml, awm, nas, nba = _phase2_update_inner(
         x, y_t, scaler_f, feat_f, feat_i, V_R, V_T, act_W_R, act_W_T,
         lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, adw_b, drift_f, drift_i,
-        cl_offsets, pi_hat, H_pos, H_neg, D_mat, eb_pmf, fparams, iparams, state_f, state_i,
+        cl_offsets, pi_hat, H_pos, H_neg, D_mat, fparams, iparams, state_f, state_i,
         n_nz_phi, n_nz_psi, c_t, q_t,
     )
     return c_t, tp_tot, missed_cnt, q_t, au, lu, npm, nh, nadm, aml, awm, 0, nas, nba, 1, ring_ovf
@@ -1431,14 +1347,14 @@ def step_update_only_nb(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     adw_b: np.ndarray, drift_f: np.ndarray, drift_i: np.ndarray,
     cl_offsets: np.ndarray, pi_hat: np.ndarray,
-    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray, eb_pmf: np.ndarray,
+    H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
     n_nz_phi: int, n_nz_psi: int, c_t: int, q_t: float,
 ) -> tuple[int, int, int, int, int, int, int, int, int]:
     return _phase2_update_inner(
         x, y_t, scaler_f, feat_f, feat_i, V_R, V_T, act_W_R, act_W_T,
         lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, adw_b, drift_f, drift_i,
-        cl_offsets, pi_hat, H_pos, H_neg, D_mat, eb_pmf, fparams, iparams, state_f, state_i,
+        cl_offsets, pi_hat, H_pos, H_neg, D_mat, fparams, iparams, state_f, state_i,
         n_nz_phi, n_nz_psi, c_t, q_t,
     )
 
@@ -1609,244 +1525,7 @@ def single_cluster_replay_nb(
 
 
 # ---------------------------------------------------------------------------
-# 5. 100% Compiled Shared FM (Apply + Gate Update + Q/P_T Update)
-# ---------------------------------------------------------------------------
-@njit(cache=True, fastmath=True)
-def fm_apply_nb(
-    P_T: np.ndarray, alpha_P: float, Q: np.ndarray,
-    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int, is_dense_phi: bool,
-    lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray,
-    cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
-    fm_s1: np.ndarray, fm_fraw: np.ndarray, fm_fclip: np.ndarray, fm_delta: np.ndarray,
-    fm_beta: np.ndarray, awake_slots: np.ndarray, n_awake: int,
-    is_gated: bool, coupled: bool, use_fm_gate: bool, loss_mode: int, n_dormant: int,
-) -> tuple[int, int]:
-    R = P_T.shape[1]
-    for r in range(R):
-        fm_s1[r] = 0.0
-        fm_fraw[r] = 0.0
-    if n_nz_phi == 0:
-        for r in range(R):
-            fm_fclip[r] = 0.0
-    else:
-        if is_dense_phi:
-            d = P_T.shape[0]
-            for f in range(d):
-                pf = feat_f[0, f]
-                pf2 = pf * pf
-                for r in range(R):
-                    pe = alpha_P * P_T[f, r]
-                    fm_s1[r] += pf * pe
-                    fm_fraw[r] += pf2 * (pe * pe)
-        else:
-            for i in range(n_nz_phi):
-                f = feat_i[0, i]
-                pf = feat_f[2, i]
-                pf2 = pf * pf
-                for r in range(R):
-                    pe = alpha_P * P_T[f, r]
-                    fm_s1[r] += pf * pe
-                    fm_fraw[r] += pf2 * (pe * pe)
-        for r in range(R):
-            fr = 0.5 * (fm_s1[r] * fm_s1[r] - fm_fraw[r])
-            fm_fraw[r] = fr
-            fm_fclip[r] = 10.0 if fr > 10.0 else (-10.0 if fr < -10.0 else fr)
-
-    any_applied = 0
-    for ai in range(n_awake):
-        sl = awake_slots[ai]
-        o0 = cl_offsets[sl]
-        o1 = cl_offsets[sl + 1]
-        b_fm = fm_beta[sl] if use_fm_gate else 1.0
-        sg_s = stage1_out[sl] if (is_gated and coupled) else 1.0
-        for p in range(o0, o1):
-            ell = lbl_i[LI_PERM, p]
-            if n_dormant > 0 and lbl_b[LB_DORM, ell] != 0:
-                continue
-            dc = 0.0
-            for r in range(R):
-                dc += Q[ell, r] * fm_fclip[r]
-            fm_delta[ell] = dc
-            if b_fm > 0.0:
-                any_applied = 1
-                z_new = lbl_f[LF_ZLIN, ell] + b_fm * dc
-                pr = _sig(z_new)
-                lbl_f[LF_PRAW, ell] = pr
-                po = _sig(z_new - math.log(_cb_wpos(pi_hat[ell]))) if loss_mode == 1 else pr
-                if is_gated and coupled:
-                    po *= sg_s
-                lbl_f[LF_GSCORE, ell] = po
-                lbl_b[LB_YHAT, ell] = 1 if po >= lbl_f[LF_THETA, ell] else 0
-
-    n_pred = 0
-    if any_applied:
-        L = lbl_f.shape[1]
-        for ell in range(L):
-            if lbl_b[LB_YHAT, ell] == 1:
-                lbl_i[LI_PRED, n_pred] = ell
-                n_pred += 1
-    return n_pred, any_applied
-
-
-@njit(cache=True, fastmath=True)
-def fm_update_full_nb(
-    Q: np.ndarray, G_Q: np.ndarray, P_T: np.ndarray, G_P: np.ndarray,
-    alpha_P: float, Z_P: float,
-    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int, is_dense_phi: bool,
-    lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray,
-    cl_offsets: np.ndarray, y_t: np.ndarray, pi_hat: np.ndarray,
-    fm_s1: np.ndarray, fm_fraw: np.ndarray, fm_fclip: np.ndarray, fm_delta: np.ndarray,
-    fm_Ll: np.ndarray, fm_Lf: np.ndarray, fm_beta: np.ndarray,
-    fm_steps: np.ndarray, fm_sleep: np.ndarray, fm_smult: np.ndarray,
-    awake_slots: np.ndarray, n_awake: int, n_dormant: int,
-    use_fm_gate: bool, probe_limit: int, step_index: int, T_R: int, tau_rel: float,
-    lr: float, mu_q: float, mu_p: float, beta_opt: float, eps_opt: float, opt_id: int, loss_mode: int,
-) -> tuple[float, float, int]:
-    R = Q.shape[1]
-    gamma_c = np.zeros(R, dtype=np.float64)
-    decay_q = 1.0 - lr * mu_q
-    any_slept = 0
-    n_upd = 0
-
-    for ai in range(n_awake):
-        sl = awake_slots[ai]
-        o0 = cl_offsets[sl]
-        o1 = cl_offsets[sl + 1]
-        sum_ll = 0.0
-        sum_lf = 0.0
-        cnt = 0
-        for p in range(o0, o1):
-            ell = lbl_i[LI_PERM, p]
-            if n_dormant > 0 and lbl_b[LB_DORM, ell] != 0:
-                continue
-            yv = int(y_t[ell])
-            z_lin = lbl_f[LF_ZLIN, ell]
-            dc = fm_delta[ell]
-            w_pos = _cb_wpos(pi_hat[ell]) if loss_mode == 1 else 1.0
-            if use_fm_gate:
-                z_ld = (z_lin - math.log(w_pos)) if loss_mode == 1 else z_lin
-                z_pd = z_ld + dc
-                sum_ll += (z_ld if z_ld > 0.0 else 0.0) - z_ld * yv + math.log1p(math.exp(-abs(z_ld)))
-                sum_lf += (z_pd if z_pd > 0.0 else 0.0) - z_pd * yv + math.log1p(math.exp(-abs(z_pd)))
-            cnt += 1
-            gf = _loss_grad(_sig(z_lin + dc), yv, loss_mode, w_pos)
-            n_upd += 1
-            for r in range(R):
-                q_pre = Q[ell, r]
-                gamma_c[r] += gf * q_pre
-                gq = gf * fm_fclip[r]
-                gqn = beta_opt * G_Q[ell, r] + gq * gq
-                G_Q[ell, r] = gqn
-                Q[ell, r] = decay_q * q_pre - (lr / math.sqrt(gqn + eps_opt)) * gq
-
-        if cnt > 0 and use_fm_gate:
-            l_lin = sum_ll / cnt
-            l_fm = sum_lf / cnt
-            st = fm_steps[sl]
-            if st == 0:
-                fm_Ll[sl] = l_lin
-                fm_Lf[sl] = l_fm
-            else:
-                fm_Ll[sl] = 0.98 * fm_Ll[sl] + 0.02 * l_lin
-                fm_Lf[sl] = 0.98 * fm_Lf[sl] + 0.02 * l_fm
-            st += 1
-            fm_steps[sl] = st
-            rel_gain = (fm_Ll[sl] - fm_Lf[sl]) / (fm_Ll[sl] + 1e-6)
-            b_new = rel_gain / tau_rel
-            fm_beta[sl] = 0.0 if b_new < 0.0 else (1.0 if b_new > 1.0 else b_new)
-            if st >= probe_limit and rel_gain < tau_rel:
-                mult = fm_smult[sl]
-                step_m = (4 * mult) if rel_gain <= 0.0 else (2 * mult)
-                fm_sleep[sl] = step_index + T_R * step_m
-                fm_smult[sl] = 32 if step_m > 32 else step_m
-                fm_steps[sl] = probe_limit - 50 if probe_limit > 50 else 0
-                fm_beta[sl] = 0.0
-                any_slept = 1
-
-    if n_upd == 0 or n_nz_phi == 0 or opt_id == 2:
-        return alpha_P, Z_P, any_slept
-
-    any_nz = False
-    for r in range(R):
-        if abs(fm_fraw[r]) >= 10.0:
-            gamma_c[r] = 0.0
-        elif gamma_c[r] != 0.0:
-            any_nz = True
-    if not any_nz:
-        return alpha_P, Z_P, any_slept
-
-    ap_new = alpha_P * (1.0 - lr * mu_p)
-    zp = Z_P / beta_opt
-    d = P_T.shape[0]
-    if opt_id == 0:
-        if zp > 1e12:
-            for r in range(R):
-                G_P[r] /= zp
-            zp = 1.0
-        sum_sq = np.zeros(R, dtype=np.float64)
-        if is_dense_phi:
-            for f in range(d):
-                pf = feat_f[0, f]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    sum_sq[r] += dp * dp
-        else:
-            for i in range(n_nz_phi):
-                f = feat_i[0, i]
-                pf = feat_f[2, i]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    sum_sq[r] += dp * dp
-        eff_lr = np.empty(R, dtype=np.float64)
-        inv_n = 1.0 / n_nz_phi
-        for r in range(R):
-            G_P[r] += zp * (sum_sq[r] * inv_n)
-            eff_lr[r] = lr / (ap_new * math.sqrt(G_P[r] / zp + eps_opt))
-        if is_dense_phi:
-            for f in range(d):
-                pf = feat_f[0, f]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    P_T[f, r] -= dp * eff_lr[r]
-        else:
-            for i in range(n_nz_phi):
-                f = feat_i[0, i]
-                pf = feat_f[2, i]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    P_T[f, r] -= dp * eff_lr[r]
-    else:
-        scale = lr / ap_new
-        if is_dense_phi:
-            for f in range(d):
-                pf = feat_f[0, f]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    P_T[f, r] -= scale * dp
-        else:
-            for i in range(n_nz_phi):
-                f = feat_i[0, i]
-                pf = feat_f[2, i]
-                pf2 = pf * pf
-                for r in range(R):
-                    dp = (pf * fm_s1[r] - pf2 * (alpha_P * P_T[f, r])) * gamma_c[r]
-                    P_T[f, r] -= scale * dp
-
-    if ap_new < 1e-4:
-        for f in range(d):
-            for r in range(R):
-                P_T[f, r] *= ap_new
-        ap_new = 1.0
-    return ap_new, zp, any_slept
-
-
-# ---------------------------------------------------------------------------
-# 6. Fast CSR Co-occurrence, Multi-Level CSR Louvain & Numba K-Means++
+# 5. Fast CSR Co-occurrence, Multi-Level CSR Louvain & Numba K-Means++
 # ---------------------------------------------------------------------------
 @njit(cache=True, fastmath=True)
 def kmeans_pp_dists_nb(rows: np.ndarray, k: int, max_iter: int, seed: int) -> np.ndarray:
@@ -2549,27 +2228,19 @@ def warmup_all_kernels() -> None:
     df = np.zeros((N_DF, 10)); di = np.zeros((N_DI, 10), dtype=np.int64)
     coff = np.array([0, 2, 4], dtype=np.int64)
     s1 = np.ones(2); pi = np.full(4, 0.1)
-    Hp = np.zeros((4, 18)); Hn = np.zeros((4, 18)); Dm = np.zeros((4, 4)); pmf = np.zeros(4)
+    Hp = np.zeros((4, 18)); Hn = np.zeros((4, 18)); Dm = np.zeros((4, 4))
     fp = np.array([0.08, 0.08, 0.001, 0.995, 1.0, 0.005, -2.2, 0.998, 0.996, 0.001, 0.002, 0.05], dtype=np.float64)
-    ip = np.array([0, 0, 10, 1, 4, 4, FL_DENSE | FL_FAST_UPD | FL_DO_CAL | FL_DO_SCALER | FL_DO_COOC | FL_DENSE_PAIRS, 17, 1], dtype=np.int64)
-    stf = np.array([1.0, 0.9999, 0.01, 10.0, 1.0, 0.998, 1.0, 0.999, 0.0, 1.0, 0.0, 0.0, 0.998, 0.85, 5.3, 1.0], dtype=np.float64)
-    sti = np.array([2, 2, 0, 1, 0, 0, 32, 2, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
+    ip = np.array([0, 0, 10, 4, 4, FL_DENSE | FL_FAST_UPD | FL_DO_CAL | FL_DO_SCALER | FL_DO_COOC | FL_DENSE_PAIRS, 17, 1], dtype=np.int64)
+    stf = np.array([1.0, 0.9999, 0.01, 10.0, 1.0, 0.998, 1.0, 0.999, 0.0, 1.0], dtype=np.float64)
+    sti = np.array([0, 32, 2, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
     rf = np.zeros((4, 4), dtype=np.float64)
     ri = np.zeros((4, 7), dtype=np.int64)
 
-    n_nz, n_nz_p, _, _, _, _, _ = step_predict_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, coff, s1, pi, fp, ip, stf, sti)
-    step_learn_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, pmf, fp, ip, stf, sti, rf, ri, 0, n_nz, n_nz_p)
-    step_update_only_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, pmf, fp, ip, stf, sti, n_nz, n_nz_p, 1, 1.0)
+    n_nz, n_nz_p, _, _, _, _ = step_predict_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, coff, s1, pi, fp, ip, stf, sti)
+    step_learn_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, rf, ri, 0, n_nz, n_nz_p)
+    step_update_only_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, n_nz, n_nz_p, 1, 1.0)
     single_cluster_replay_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, 0, 0, 2, True, True, 1.0, 0.0, lf, li, lb, af, ai, yt, pi, fp, ip, stf, sti, Hp, Hn)
     scaler_update_nb(x, fi, n_nz, sf, stf)
-
-    PT = np.zeros((4, 4)); Qm = np.zeros((4, 4)); GQm = np.zeros((4, 4)); GP = np.zeros(4)
-    fs1 = np.zeros(4); ffr = np.zeros(4); ffc = np.zeros(4); fdl = np.zeros(4)
-    fll = np.zeros(2); flf = np.zeros(2); fbt = np.zeros(2)
-    fst = np.zeros(2, dtype=np.int64); fsl = np.zeros(2, dtype=np.int64); fsm = np.ones(2, dtype=np.int64)
-    aw = np.array([0], dtype=np.int64)
-    fm_apply_nb(PT, 1.0, Qm, ff, fi, n_nz, True, lf, li, lb, coff, s1, pi, fs1, ffr, ffc, fdl, fbt, aw, 1, True, False, True, 0, 0)
-    fm_update_full_nb(Qm, GQm, PT, GP, 1.0, 1.0, ff, fi, n_nz, True, lf, li, lb, coff, yt, pi, fs1, ffr, ffc, fdl, fll, flf, fbt, fst, fsl, fsm, aw, 1, 0, True, 200, 1, 1000, 0.005, 0.08, 0.02, 0.002, 0.995, 1.0, 0, 0)
 
     kmeans_pp_dists_nb(np.eye(4, dtype=np.float64), 2, 10, 42)
     dense_cooc_to_csr_nb(Dm, np.ones(4), 1.0, 5.0, 0.5, 0.01)

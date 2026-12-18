@@ -19,11 +19,9 @@ import numpy as np
 
 from clasp_components import (
     BatchEBMonitor,
-    EBQuantileGateWidth,
     LazyHistogramCalibrator,
     LazySparseCooccurrence,
     SparseRMSScalerV2,
-    inverted_index_aligned_bucketing,
     local_louvain_split_csr,
     positive_label_mask,
     sigmoid,
@@ -31,28 +29,25 @@ from clasp_components import (
     validate_feature_vector,
 )
 from clasp_kernels import (
-    AB_ADM, AB_COMM, AB_PICK, AB_POSC, ADW_CAP,
+    AB_ADM, AB_COMM, AB_POSC, ADW_CAP,
     AF_ADM, AF_ALPHA, AF_ASTEP, AF_G, AF_HLW, AF_LW, AF_MSIZE, AF_MW1, AF_MW2, AF_MWV,
     AF_PI, AF_STRN, AF_UDEB, AF_UGAT, AF_WPOS, AF_XI, AF_Z,
     AI_ADMS, AI_AGE, AI_MOBS, AI_POSS,
     DF_ABS, DF_ABT, DF_ABV, DF_EF, DF_ES, DF_WTOT, DF_WVAR,
     DI_ABN, DI_DEN, DI_FIDX, DI_NA, DI_NB, DI_PCNT, DI_TCH, DI_TCUT, DI_TP, DI_WWID,
     FL_ACT_POSW, FL_ADM_ONLY_S1, FL_CHECK_DQ, FL_COUPLED, FL_DENSE, FL_DENSE_PAIRS,
-    FL_DIAG_QUAD, FL_DO_CAL, FL_DO_COOC, FL_DO_EB, FL_DO_EMA_MON, FL_DO_MISS_MON,
+    FL_DIAG_QUAD, FL_DO_CAL, FL_DO_COOC, FL_DO_EMA_MON, FL_DO_MISS_MON,
     FL_DO_SCALER, FL_DO_STRUCT, FL_FAST_UPD, FL_GATED, FL_MECH_A1, FL_MULTI_DORM,
-    FL_TRACK_PAIRS, FL_USE_TAUG, FL_USE_TOPR,
+    FL_TRACK_PAIRS,
     FP_BETA, FP_DLTDRF, FP_DLTLOC, FP_DLTMAR, FP_EPS, FP_L2, FP_LRA, FP_LRL, FP_LTAUG, FP_MONG, FP_MONG2, FP_MUSH,
-    IP_BURN, IP_DRIFT, IP_FLAGS, IP_GBINS, IP_LOSS, IP_OPT, IP_RCUR, IP_SEND, IP_SSTART,
+    IP_BURN, IP_DRIFT, IP_FLAGS, IP_GBINS, IP_LOSS, IP_OPT, IP_SEND, IP_SSTART,
     LB_AWAK, LB_DORM, LB_YHAT,
-    LF_ALPHA, LF_ASH, LF_B, LF_DOTS, LF_G, LF_GSCORE, LF_GSH, LF_NTILDE, LF_PRAW, LF_STEP, LF_THETA, LF_Z, LF_ZLIN,
+    LF_ALPHA, LF_ASH, LF_B, LF_DOTS, LF_G, LF_GSCORE, LF_GSH, LF_NTILDE, LF_PRAW, LF_STEP, LF_THETA, LF_Z,
     LI_INVPERM, LI_L2ORD, LI_L2SLOT, LI_PERM, LI_POS, LI_PRED, LI_RPOS,
     N_AB, N_AF, N_AI, N_DF, N_DI, N_FP, N_IP, N_LB, N_LF, N_LI, N_SF, N_SI,
-    SF_CAL_G, SF_CAL_Z, SF_COOC_G, SF_COOC_W, SF_COOC_Z, SF_DENS_EMA, SF_EB_G, SF_EB_LT, SF_EB_Q,
-    SF_EB_W1, SF_EB_W2, SF_EB_Z, SF_SCAL_CL, SF_SCAL_FL, SF_SCAL_G, SF_SCAL_Z,
-    SI_ADM_TICK, SI_CHK_INT, SI_EB_CAP, SI_EB_KAP, SI_EB_NM, SI_EB_OBS, SI_EB_RT,
-    SI_NAW, SI_NDORM, SI_NK, SI_NPOSK, SI_NPRED, SI_RHEAD, SI_RLEN, SI_TIDX,
-    fm_apply_nb,
-    fm_update_full_nb,
+    SF_CAL_G, SF_CAL_Z, SF_COOC_G, SF_COOC_W, SF_COOC_Z, SF_DENS_EMA,
+    SF_SCAL_CL, SF_SCAL_FL, SF_SCAL_G, SF_SCAL_Z,
+    SI_ADM_TICK, SI_CHK_INT, SI_NAW, SI_NDORM, SI_NK, SI_NPOSK, SI_NPRED, SI_RHEAD, SI_RLEN, SI_TIDX,
     ht_insert_pairs_nb,
     scaler_update_nb,
     single_cluster_replay_nb,
@@ -93,28 +88,17 @@ class CLASPConfig:
     use_mech_a1: bool = True
     mu_sh: float = 0.005
 
-    # Pillar 2: Mech A2 (Self-Gated Cluster_QuadFM)
-    use_mech_a2: bool = True
-    fm_rank: Optional[int] = None
-    use_fm_gate: bool = True
-    tau_rel_fm: float = 0.03
-    fm_probe_steps: int = 200
-    mu_q: float = 0.02
-    mu_p: float = 0.002
+    # Pillar 2: Causal Continuous Diagonal Quadratic Augmentation
     diag_quad_mode: str = "auto"  # "auto", "on", "off"
     diag_quad_detect_steps: int = 50
     diag_quad_max_features: int = 256
     diag_quad_cont_threshold: float = 0.05
 
-    # Pillar 3: Dormant Pool, Bucketing, Gating Guard, Base Learner
+    # Pillar 3: Dormant Pool, Rare-Label Bucketing, Gating Guard, Base Learner
     use_dormant: bool = True
     b_init: float = -1.0
-    bucketing_mode: str = "aligned"  # "aligned", "freq_v1", "none"
-    tau_sim: float = 0.25
-    buck_scan_order: str = "asc_pi"  # "asc_pi", "desc_N"
+    bucketing_mode: str = "freq"  # "freq", "none"
     bucket_max: int = 16
-    buck_k_top: int = 16
-    buck_p_max: int = 32
     use_cost_gate: bool = True
     L_gate: int = 24
     eta_on: float = 0.70
@@ -147,13 +131,9 @@ class CLASPConfig:
     delta_Q_drift: float = 0.025
     rho_keep: float = 0.75
 
-    # Gating & Scale-Invariant EB-CDF r_t
+    # Gating & Transfer
     tau_g: float = 0.12
     burn_in: int = 50
-    use_eb_rt: bool = True
-    use_top_r: bool = True
-    use_tau_g: bool = True
-    q_quantile: float = 0.75
     coupled_scores: bool = False
     admitted_only_stage1: bool = False
     use_transfer: bool = True
@@ -189,8 +169,7 @@ class CLASPConfig:
             "loss_mode": {"bce", "cb_bce", "asl_lite"},
             "cal_mode": {"v2_flat", "v2_hier", "none"},
             "drift_mode": {"local_f1", "global_f1", "none"},
-            "bucketing_mode": {"aligned", "freq_v1", "none"},
-            "buck_scan_order": {"asc_pi", "desc_N"},
+            "bucketing_mode": {"freq", "none"},
         }
         for name, choices in valid.items():
             if getattr(self, name) not in choices:
@@ -206,7 +185,6 @@ def flat_br_config(**overrides: Any) -> CLASPConfig:
     defaults: Dict[str, Any] = {
         "partition_mode": "flat",
         "use_mech_a1": False,
-        "use_mech_a2": False,
     }
     defaults.update(overrides)
     return CLASPConfig(**defaults)
@@ -274,9 +252,7 @@ class PredictionTrace:
             "act_scored_count": tc[9],
             "admitted_labels": tc[10],
             "n_pred": tc[11],
-            "unique_topr": tc[12],
-            "n_awake_fm": tc[13],
-            "sing_end_pred": tc[14],
+            "sing_end_pred": tc[12],
         }
 
     @property
@@ -331,7 +307,6 @@ class CLASP:
         self.random_groups = bool(cfg.random_label_clusters)
         self.bucketing_mode = "none" if self.random_groups else cfg.bucketing_mode
         self.use_mech_a1 = bool(cfg.use_mech_a1 and self.clustering_enabled)
-        self.use_mech_a2 = bool(cfg.use_mech_a2)
         self._opt_id = 0 if cfg.opt_mode == "adagrad_norm" else (1 if cfg.opt_mode == "sgd" else 2)
         self._loss_id = 0 if cfg.loss_mode == "bce" else (1 if cfg.loss_mode == "cb_bce" else 2)
         self._drift_id = 0 if cfg.drift_mode == "none" else (1 if cfg.drift_mode == "local_f1" else 2)
@@ -374,7 +349,6 @@ class CLASP:
         self.alpha_sh = self._lbl_f[LF_ASH]
         self.G_sh = self._lbl_f[LF_GSH]
         self._dots_buf = self._lbl_f[LF_DOTS]
-        self._z_lin_buf = self._lbl_f[LF_ZLIN]
         self._p_raw_buf = self._lbl_f[LF_PRAW]
         self._g_buf = self._lbl_f[LF_GSCORE]
         self._step_buf = self._lbl_f[LF_STEP]
@@ -397,26 +371,6 @@ class CLASP:
         self._yh_buf = self._lbl_b[LB_YHAT]
         self._awakening_mask = self._lbl_b[LB_AWAK].view(np.bool_)
         self._n_dormant = L if cfg.use_dormant else 0
-
-        # Shared FM trunk (Mech A2) + flat slot-indexed gate arrays
-        self.fm_rank = 0
-        self.fm_P_T: Optional[np.ndarray] = None
-        self.fm_alpha_P = 1.0
-        self.fm_Z_P = 1.0
-        self.fm_G_P: Optional[np.ndarray] = None
-        self.fm_Q = np.zeros((L, 0), dtype=np.float64)
-        self.fm_G_Q = np.zeros((L, 0), dtype=np.float64)
-        self._fm_s1 = self._fm_fraw = self._fm_fclip = self._empty_f
-        self._fm_delta = np.zeros(L, dtype=np.float64)
-        self._fm_Ll = np.zeros(L + 1, dtype=np.float64)
-        self._fm_Lf = np.zeros(L + 1, dtype=np.float64)
-        self._fm_beta = np.zeros(L + 1, dtype=np.float64)
-        self._fm_steps = np.zeros(L + 1, dtype=np.int64)
-        self._fm_sleep = np.zeros(L + 1, dtype=np.int64)
-        self._fm_smult = np.ones(L + 1, dtype=np.int64)
-        self._fm_awake_buf = np.zeros(L + 1, dtype=np.int64)
-        self._fm_slots_count = 1 if L >= 2 else 0
-        self._fm_next_wake = 0
 
         # Partition & activator state
         self._next_cid = 0
@@ -466,16 +420,13 @@ class CLASP:
         self.score_ratio_ema = 1.0
         self._sr_warm_init = False
 
-        # Co-occurrence (bound zero-copy into _lbl_f[LF_NTILDE] and _lbl_i[LI_RPOS]), gate width, calibration
+        # Co-occurrence (bound zero-copy into _lbl_f[LF_NTILDE] and _lbl_i[LI_RPOS]) & calibration
         lambda_co_eff = cfg.lambda_co if L <= 512 else min(cfg.lambda_co, 1.0 / (2.0 * L))
         self.cooc = LazySparseCooccurrence(
             L=L, lambda_co=lambda_co_eff, eta_A=cfg.eta_A, n_c=cfg.n_c, track_pairs=self.clustering_enabled
         )
         self.cooc.N_tilde = self._lbl_f[LF_NTILDE]
         self.cooc.raw_pos_counts = self._lbl_i[LI_RPOS]
-        self.eb_gate = EBQuantileGateWidth(q=cfg.q_quantile)
-        self.v1_r_t = 1
-        self.v1_fw = self.v1_fwf = 0.0
 
         self.cal: Optional[LazyHistogramCalibrator] = (
             None
@@ -497,9 +448,7 @@ class CLASP:
 
         # Packed scalar parameter & state arrays for 2-call Numba dispatch
         self._base_flags = (
-            (FL_USE_TAUG if cfg.use_tau_g else 0)
-            | (FL_USE_TOPR if cfg.use_top_r else 0)
-            | (FL_ACT_POSW if cfg.act_pos_weight else 0)
+            (FL_ACT_POSW if cfg.act_pos_weight else 0)
             | (FL_MECH_A1 if self.use_mech_a1 else 0)
             | (FL_COUPLED if cfg.coupled_scores else 0)
             | (FL_ADM_ONLY_S1 if cfg.admitted_only_stage1 else 0)
@@ -513,7 +462,7 @@ class CLASP:
             dtype=np.float64,
         )
         self._iparams = np.array(
-            [self._opt_id, self._loss_id, cfg.burn_in, 1, 0, 0, self._base_flags,
+            [self._opt_id, self._loss_id, cfg.burn_in, 0, 0, self._base_flags,
              self.cal.G if self.cal is not None else 0, self._drift_id],
             dtype=np.int64,
         )
@@ -532,7 +481,6 @@ class CLASP:
         self._state_i[SI_CHK_INT] = cfg.adwin_clock
         self._state_i[SI_NK] = 1
         self._state_i[SI_NDORM] = self._n_dormant
-        self._sync_eb_to_state()
 
         self._ring_f = np.zeros((0, 0), dtype=np.float64)
         self._ring_i = np.zeros((0, 0), dtype=np.int64)
@@ -558,7 +506,7 @@ class CLASP:
         self._last_drift_sample: Optional[int] = None
         self._last_replay_size = 0
         self._t_init: Optional[int] = None
-        self._partitioned_steps = self._gated_steps = self._unique_topr_admissions = 0
+        self._partitioned_steps = self._gated_steps = 0
         self._metric_samples = self._true_label_count = self._true_cluster_count = 0
         self._missed_labels = self._activation_missed_labels = self._br_missed_labels = 0
         self._activation_missed_clusters = self._false_positive_activated_clusters = 0
@@ -606,16 +554,6 @@ class CLASP:
         self._pos_slots_buf = self._act_i[AI_POSS]
         self._act_is_comm = self._act_b[AB_COMM].view(np.bool_)
         self._adm_buf = self._act_b[AB_ADM]
-
-    def _sync_eb_to_state(self) -> None:
-        eb = self.eb_gate
-        sf, si = self._state_f, self._state_i
-        sf[SF_EB_Z], sf[SF_EB_W1], sf[SF_EB_W2], sf[SF_EB_G], sf[SF_EB_Q], sf[SF_EB_LT] = (
-            eb.Z, eb.w1, eb.w2, eb.gamma, eb.q, eb._lt
-        )
-        si[SI_EB_NM], si[SI_EB_CAP], si[SI_EB_OBS], si[SI_EB_RT], si[SI_EB_KAP] = (
-            eb.n_multi, eb.cap, eb._obs, eb.r_t, eb.kappa
-        )
 
     def _sync_cooc_from_state(self) -> None:
         self.cooc.Z = float(self._state_f[SF_COOC_Z])
@@ -725,10 +663,6 @@ class CLASP:
             self._ring_i = np.zeros((r_max, 3 + 256 + cap_y), dtype=np.int64)
         self._ring_x_over.clear()
         self._ring_y_over.clear()
-        if self.use_mech_a2 and self.d_raw <= cfg.diag_quad_max_features:
-            self._init_shared_fm_trunk()
-            if self.L >= 2:
-                self._init_fm_slot(0)
         self._initialized = True
 
     def _alloc_feature_buffers(self) -> None:
@@ -741,30 +675,6 @@ class CLASP:
         self._psi_nz_buf = self._feat_f[3]
         self._nz_phi_buf = self._feat_i[0, : self.d_raw]
         self._nz_psi_buf = self._feat_i[1]
-
-    def _init_shared_fm_trunk(self) -> None:
-        cfg = self.config
-        self.fm_rank = int(cfg.fm_rank) if cfg.fm_rank is not None else (8 if self.use_diag_quad else 4)
-        sigma_p = min(0.15, 0.90 / math.sqrt(max(1.0, float(self.d_raw))))
-        self.fm_P_T = np.random.default_rng(cfg.random_state + 7919).normal(0.0, sigma_p, size=(self.d_raw, self.fm_rank))
-        self.fm_alpha_P = self.fm_Z_P = 1.0
-        self.fm_G_P = (
-            np.zeros((self.d_raw, self.fm_rank), dtype=np.float64) if cfg.opt_mode == "adagrad"
-            else (np.zeros(self.fm_rank, dtype=np.float64) if cfg.opt_mode == "adagrad_norm" else None)
-        )
-        if self.fm_Q.shape[1] != self.fm_rank:
-            self.fm_Q = np.zeros((self.L, self.fm_rank), dtype=np.float64)
-            self.fm_G_Q = np.zeros((self.L, self.fm_rank), dtype=np.float64)
-        self._fm_s1 = np.zeros(self.fm_rank, dtype=np.float64)
-        self._fm_fraw = np.zeros(self.fm_rank, dtype=np.float64)
-        self._fm_fclip = np.zeros(self.fm_rank, dtype=np.float64)
-
-    def _init_fm_slot(self, sl: int) -> None:
-        self._fm_Ll[sl] = self._fm_Lf[sl] = 0.0
-        self._fm_beta[sl] = 1.0 if not self.config.use_fm_gate else 0.0
-        self._fm_steps[sl] = self._fm_sleep[sl] = 0
-        self._fm_smult[sl] = 1
-        self._fm_next_wake = 0
 
     def _refresh_act_w_pos_cache(self) -> None:
         n_m = self._act_pi_ema.size
@@ -802,19 +712,6 @@ class CLASP:
         self._alloc_feature_buffers()
         if prev == "R":
             self._set_layout("R")
-        if self.use_mech_a2 and self.config.fm_rank is None and self.fm_rank < 8 and self.d_raw <= self.config.diag_quad_max_features:
-            self._init_shared_fm_trunk()
-            for sl in range(self._fm_slots_count):
-                self._init_fm_slot(sl)
-
-    def _materialize_rows(self, indices: Sequence[int]) -> np.ndarray:
-        idx = np.asarray(indices, dtype=np.int64)
-        p_idx = self._inv_perm[idx]
-        if self._layout == "R":
-            assert self._V_R is not None
-            return self.alpha_v[idx, None] * self._V_R[p_idx, : self.d_raw]
-        assert self._V_T is not None
-        return (self.alpha_v[None, idx] * self._V_T[: self.d_raw, p_idx]).T
 
     def _compute_softmax_transfer(
         self, members: List[int], pi_hat: np.ndarray, V_R_raw: Optional[np.ndarray] = None
@@ -986,9 +883,6 @@ class CLASP:
         if global_reset:
             self.scaler.reset()
             self._state_f[SF_SCAL_Z] = 1.0
-            self.eb_gate.reset(n_multi=len(self._multi_cids))
-            self._sync_eb_to_state()
-            self.v1_fw = self.v1_fwf = 0.0
 
         lbls = [ell for cid in cids for ell in self.cluster_members.get(cid, [])]
         if lbls:
@@ -1002,22 +896,12 @@ class CLASP:
             elif self.config.opt_mode == "adagrad_norm":
                 self._G_v_1d[arr] = 0.0
             self.alpha_sh[arr] = self.G_sh[arr] = 0.0
-            self.fm_Q[arr] = self.fm_G_Q[arr] = 0.0
             if self.cal is not None:
                 if global_reset:
                     self.cal.reset_all(count_reset=True)
                     self._state_f[SF_CAL_Z] = 1.0
                 else:
                     self.cal.reset_labels(lbls)
-        if global_reset and self.fm_P_T is not None:
-            self._init_shared_fm_trunk()
-            for sl in range(self._fm_slots_count):
-                if int(self._fm_sleep[sl]) > self.samples_seen:
-                    self._fm_Ll[sl] = self._fm_Lf[sl] = self._fm_beta[sl] = 0.0
-                else:
-                    self._init_fm_slot(sl)
-            if self._fm_slots_count > 0:
-                self._fm_next_wake = int(self._fm_sleep[: self._fm_slots_count].min())
 
         for cid in cids:
             slot = self._cid_to_slot.get(cid)
@@ -1034,13 +918,6 @@ class CLASP:
                 self._all_warm = False
                 self._adm_mon.reset_slots(np.array([slot], dtype=np.int64))
                 self._clear_adwin_col(self.L + 2 + slot)
-            if (not global_reset) and self.fm_P_T is not None:
-                fm_sl = slot if slot is not None else (0 if (not self.has_partitioned and self._fm_slots_count == 1) else -1)
-                if 0 <= fm_sl < self._fm_slots_count:
-                    if int(self._fm_sleep[fm_sl]) > self.samples_seen:
-                        self._fm_Ll[fm_sl] = self._fm_Lf[fm_sl] = self._fm_beta[fm_sl] = 0.0
-                    else:
-                        self._init_fm_slot(fm_sl)
             oi = self._cid_to_ord.get(cid)
             if oi is not None:
                 self._drift_f[DF_EF, oi] = self._drift_f[DF_ES, oi] = 0.0
@@ -1121,20 +998,14 @@ class CLASP:
         # O(L) exact Jaccard overlap discovery
         old_sizes = {cid: len(m) for cid, m in self.cluster_members.items()}
         cand_pairs: List[Tuple[float, int, int]] = []
-        best_overlap: Dict[int, int] = {}
         for ni, members in enumerate(new_clusters):
             counts: Dict[int, int] = {}
             for ell in members:
                 ocid = int(self.label_to_cid[ell])
                 counts[ocid] = counts.get(ocid, 0) + 1
-            best_inter, best_ocid = 0, -1
             n_sz = len(members)
             for ocid, inter in counts.items():
                 cand_pairs.append((inter / float(n_sz + old_sizes[ocid] - inter), ni, ocid))
-                if inter > best_inter or (inter == best_inter and ocid < best_ocid):
-                    best_inter, best_ocid = inter, ocid
-            if best_ocid >= 0:
-                best_overlap[ni] = best_ocid
         cand_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
 
         used_old: Set[int] = set()
@@ -1174,12 +1045,11 @@ class CLASP:
                         self.b_lbl[ell] += self.alpha_sh[ell] * xi_deb
                         self.alpha_sh[ell] = self.G_sh[ell] = 0.0
 
-        # Snapshot old per-ord, per-slot, and FM arrays before overwrite
+        # Snapshot old per-ord and per-slot arrays before overwrite
         old_multi_count = len(self._multi_cids)
         old_slot_map = dict(self._cid_to_slot)
         old_cid_to_ord = dict(self._cid_to_ord)
         old_n_k = len(self._ordered_cids)
-        old_had_part = self.has_partitioned
         old_df = self._drift_f[:, :old_n_k].copy()
         old_di = self._drift_i[:, :old_n_k].copy()
         old_adw_c = self._adw_b[:old_n_k].copy() if old_n_k > 1 else None
@@ -1190,21 +1060,6 @@ class CLASP:
         self._drift_i[:, : self.L] = 0
         self._drift_f[:, self.L + 1 :] = 0.0
         self._drift_i[:, self.L + 1 :] = 0
-
-        old_fm_n = self._fm_slots_count
-        old_fm_Ll = self._fm_Ll[:old_fm_n].copy()
-        old_fm_Lf = self._fm_Lf[:old_fm_n].copy()
-        old_fm_b = self._fm_beta[:old_fm_n].copy()
-        old_fm_st = self._fm_steps[:old_fm_n].copy()
-        old_fm_sl = self._fm_sleep[:old_fm_n].copy()
-        old_fm_sm = self._fm_smult[:old_fm_n].copy()
-        fm_all_inactive_sleep = 0
-        fm_max_smult = 2
-        if old_fm_n > 0 and float(old_fm_b.max()) <= 0.0:
-            msl = int(old_fm_sl.max())
-            if msl > self.samples_seen:
-                fm_all_inactive_sleep = msl
-                fm_max_smult = int(old_fm_sm.max())
         old_act_f = self._act_f.copy() if can_gate else None
         old_act_i = self._act_i.copy() if can_gate else None
         old_act_G_2d = self._act_G_2d if can_gate else None
@@ -1222,7 +1077,6 @@ class CLASP:
         w_cols, alpha_l, xi_l, g_cols, z_l, age_l, pi_l, adm_l, comm_l = [], [], [], [], [], [], [], [], []
         adm_copy_pairs: List[Tuple[int, int]] = []
         new_lr: Dict[int, int] = {}
-        preserved_multi = 0
         V_R_raw: Optional[np.ndarray] = None
         if can_gate and cfg.use_transfer and prev_layout == "T" and self._V_T is not None:
             n_new_multi = sum(
@@ -1264,39 +1118,12 @@ class CLASP:
             new_l2slot[m_arr] = slot_new
             comm_l.append(kind == "community")
 
-            if self.fm_P_T is not None:
-                src_cid = cid if (j_val >= cfg.rho_keep and cid in old_slot_map) else best_overlap.get(ni, -1)
-                src_fm_sl = old_slot_map.get(src_cid, 0 if (not old_had_part and old_fm_n == 1) else -1)
-                if 0 <= src_fm_sl < old_fm_n:
-                    self._fm_Ll[slot_new], self._fm_Lf[slot_new], self._fm_beta[slot_new] = (
-                        old_fm_Ll[src_fm_sl], old_fm_Lf[src_fm_sl], old_fm_b[src_fm_sl]
-                    )
-                    self._fm_steps[slot_new], self._fm_sleep[slot_new], self._fm_smult[slot_new] = (
-                        old_fm_st[src_fm_sl], old_fm_sl[src_fm_sl], old_fm_sm[src_fm_sl]
-                    )
-                    old_m = old_sets.get(src_cid, set())
-                    for ell in members:
-                        if ell not in old_m:
-                            self.fm_Q[ell] = self.fm_G_Q[ell] = 0.0
-                else:
-                    self._fm_Ll[slot_new] = self._fm_Lf[slot_new] = 0.0
-                    self._fm_beta[slot_new] = 1.0 if not cfg.use_fm_gate else 0.0
-                    if fm_all_inactive_sleep > self.samples_seen:
-                        self._fm_steps[slot_new], self._fm_sleep[slot_new], self._fm_smult[slot_new] = (
-                            cfg.fm_probe_steps, fm_all_inactive_sleep, fm_max_smult
-                        )
-                    else:
-                        self._fm_steps[slot_new] = self._fm_sleep[slot_new] = 0
-                        self._fm_smult[slot_new] = 1
-                    self.fm_Q[m_arr] = self.fm_G_Q[m_arr] = 0.0
-
             if not can_gate:
                 continue
 
             old_slot = old_slot_map.get(cid)
             if j_val >= cfg.rho_keep and old_slot is not None and act_W_old is not None:
                 assert old_act_f is not None and old_act_i is not None and old_miss_df is not None and old_miss_di is not None and old_adw_miss is not None
-                preserved_multi += 1
                 if j_val == 1.0:
                     w_cols.append(act_W_old[:, old_slot].copy())
                     alpha_l.append(float(old_act_f[AF_ALPHA, old_slot]))
@@ -1472,9 +1299,6 @@ class CLASP:
             self._act_G_2d = None
             self._all_warm = False
 
-        self._fm_slots_count = n_m
-        self._fm_next_wake = int(self._fm_sleep[:n_m].min()) if (self.fm_P_T is not None and n_m > 0) else 0
-
         if cfg.drift_mode == "local_f1":
             self.last_reset_step = new_lr
 
@@ -1482,55 +1306,23 @@ class CLASP:
         self.partition_version += 1
         self._partition_changes += 1
         self._clear_adwin_col(self.L + 1)
-        if can_gate and not (n_m == old_multi_count and old_multi_count > 0 and preserved_multi >= 0.80 * old_multi_count):
-            self.eb_gate.reset(n_multi=n_m, keep_r=int(self._state_i[SI_EB_RT]) if int(self._state_i[SI_EB_RT]) > 0 else None)
-            self._sync_eb_to_state()
-            self.v1_r_t = min(n_m, max(1, self.v1_r_t)) if n_m > 0 else 0
-            self.v1_fw = self.v1_fwf = 0.0
         self._update_gating_guard(pi_hat)
         self._refresh_next_adapt_t()
         return True
 
     def _bucket_singletons(
-        self, singletons: List[int], N_t: np.ndarray, pi_hat: np.ndarray
+        self, singletons: List[int], pi_hat: np.ndarray
     ) -> Tuple[List[List[int]], List[str]]:
         cfg = self.config
-        if (not self._can_ever_gate) or self.bucketing_mode == "none" or len(singletons) < 2:
+        if (not self._can_ever_gate) or self.bucketing_mode == "none" or cfg.bucket_max < 2 or len(singletons) < 2:
             return [[ell] for ell in sorted(singletons)], ["singleton"] * len(singletons)
-        if self.bucketing_mode == "aligned":
-            W_sub = self._materialize_rows(singletons)
-            row_map = {ell: i for i, ell in enumerate(singletons)}
-            out = inverted_index_aligned_bucketing(
-                singletons=singletons, N_t=N_t, pi_hat=pi_hat, W_eff=W_sub, kappa_adm=self.kappa_adm,
-                m_buck=cfg.bucket_max, tau_sim=cfg.tau_sim, scan_order=cfg.buck_scan_order,
-                k_top=cfg.buck_k_top, p_max=cfg.buck_p_max, label_row_map=row_map,
-            )
-            multi_b = [c for c in out if len(c) >= 2]
-            rem_s = [c[0] for c in out if len(c) == 1]
-            rare_s = [e for e in rem_s if pi_hat[e] <= 0.015]
-            if len(rare_s) >= 8 and self.L >= cfg.L_gate:
-                rare_set = set(rare_s)
-                keep_s = [[e] for e in rem_s if e not in rare_set]
-                rare_s.sort(key=lambda e: (float(pi_hat[e]), e))
-                cur: List[int] = []
-                cur_pi = 0.0
-                for e in rare_s:
-                    pe = float(pi_hat[e])
-                    if cur and (len(cur) >= cfg.bucket_max or self.kappa_adm * (cur_pi + pe) >= 0.20):
-                        multi_b.append(sorted(cur))
-                        cur, cur_pi = [e], pe
-                    else:
-                        cur.append(e)
-                        cur_pi += pe
-                if cur:
-                    (multi_b if len(cur) >= 2 else keep_s).append(sorted(cur))
-                out = sorted(multi_b + keep_s, key=lambda c: c[0])
-            return out, ["bucket" if len(c) >= 2 else "singleton" for c in out]
         s_sorted = sorted(singletons, key=lambda e: (float(pi_hat[e]), e))
         buckets, cur_B, cur_Pi = [], [s_sorted[0]], float(pi_hat[s_sorted[0]])
         for ell in s_sorted[1:]:
             p_l = float(pi_hat[ell])
-            can_add = len(cur_B) < cfg.bucket_max and ((2.0 * (cur_Pi + p_l) < 1.0) if len(cur_B) == 1 else ((cur_Pi + (len(cur_B) + 1) * p_l) < 1.0))
+            can_add = len(cur_B) < cfg.bucket_max and (
+                (2.0 * (cur_Pi + p_l) < 1.0) if len(cur_B) == 1 else ((cur_Pi + (len(cur_B) + 1) * p_l) < 1.0)
+            )
             if can_add:
                 cur_B.append(ell)
                 cur_Pi += p_l
@@ -1640,12 +1432,10 @@ class CLASP:
     # Public Prequential API: 2-Call Fused Predict & Learn
     # ------------------------------------------------------------------
     def _run_predict_kernel(
-        self, x: np.ndarray, pi_hat: np.ndarray, step_index: int, check_dq: bool = False
-    ) -> Tuple[int, int, int, bool, bool, int, int, int, int, int, int]:
-        cfg = self.config
+        self, x: np.ndarray, pi_hat: np.ndarray, check_dq: bool = False
+    ) -> Tuple[int, int, int, bool, bool, int, int, int, int]:
         is_gated = self.clustering_enabled and self.has_partitioned and self.gating_enabled
         ip = self._iparams
-        ip[IP_RCUR] = int(self._state_i[SI_EB_RT]) if cfg.use_eb_rt else self.v1_r_t
         ip[IP_SSTART] = self._sing_start
         ip[IP_SEND] = self._sing_start + self._n_active_sing
 
@@ -1663,7 +1453,7 @@ class CLASP:
             V_T = self._V_T if not is_d_now else self._empty_2d
             act_W_R = self._act_W_R_arr if (is_d_now and self._act_W_R_arr is not None) else self._empty_2d
             act_W_T = self._act_W_T_arr if ((not is_d_now) and self._act_W_T_arr is not None) else self._empty_2d
-            n_nz_phi, n_nz_psi, dq_cont, n_scored, n_pred, unique_topr, n_adm = step_predict_nb(
+            n_nz_phi, n_nz_psi, dq_cont, n_scored, n_pred, n_adm = step_predict_nb(
                 x, self._scaler_f, self._feat_f, self._feat_i,
                 V_R, V_T, act_W_R, act_W_T,
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
@@ -1678,43 +1468,8 @@ class CLASP:
 
         is_dense_phi = n_nz_phi >= self._SPARSE_RATIO * self.d_raw
         is_d_now = self._layout == "R"
-        n_awake_fm = 0
-        if (
-            self.fm_P_T is not None
-            and (self.use_diag_quad or cfg.diag_quad_mode == "off")
-            and step_index >= self._fm_next_wake
-            and self._fm_slots_count > 0
-        ):
-            sl_arr = self._fm_sleep
-            aw_buf = self._fm_awake_buf
-            if not is_gated:
-                for s in range(self._fm_slots_count):
-                    if step_index >= int(sl_arr[s]):
-                        aw_buf[n_awake_fm] = s
-                        n_awake_fm += 1
-            else:
-                for i in range(n_adm):
-                    s = int(self._adm_slots_buf[i])
-                    if step_index >= int(sl_arr[s]):
-                        aw_buf[n_awake_fm] = s
-                        n_awake_fm += 1
-            if n_awake_fm > 0:
-                new_np, applied = fm_apply_nb(
-                    self.fm_P_T, self.fm_alpha_P, self.fm_Q,
-                    self._feat_f, self._feat_i, n_nz_phi, is_dense_phi,
-                    self._lbl_f, self._lbl_i, self._lbl_b,
-                    self._cl_offsets, self._stage1_buf, pi_hat,
-                    self._fm_s1, self._fm_fraw, self._fm_fclip, self._fm_delta,
-                    self._fm_beta, aw_buf, n_awake_fm,
-                    is_gated, cfg.coupled_scores, cfg.use_fm_gate, self._loss_id, self._n_dormant,
-                )
-                if applied:
-                    n_pred = new_np
-            elif not is_gated:
-                self._fm_next_wake = int(self._fm_sleep[: self._fm_slots_count].min())
-
         act_sc = self._n_multi if is_gated else 0
-        return n_nz_phi, n_nz_psi, dq_cont, is_dense_phi, is_d_now, act_sc, n_scored, n_pred, unique_topr, n_adm, n_awake_fm
+        return n_nz_phi, n_nz_psi, dq_cont, is_dense_phi, is_d_now, act_sc, n_scored, n_pred, n_adm
 
     def predict_detailed(self, x: Sequence[float]) -> PredictionTrace:
         """Read-only prequential prediction returning a reusable PredictionTrace."""
@@ -1732,7 +1487,7 @@ class CLASP:
                 sample_index=next_sample, partition_version=self.partition_version, partition=self._partition_tuple,
                 features=features.copy(), stage1_scores=np.ones(len(self._ordered_cids), dtype=np.float64),
                 combined_scores=g_t, prediction=y_hat, _adm_raw=self._all_ord_tuple,
-                _ct=(True, 0, True, 0, 0, 0, False, False, self._empty_f, 0, adm_l, 0, 0, 0, 0),
+                _ct=(True, 0, True, 0, 0, 0, False, False, self._empty_f, 0, adm_l, 0, 0),
             )
 
         if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.ndim == 1 and x.size == self.d_raw:
@@ -1746,8 +1501,8 @@ class CLASP:
         else:
             pi_hat = self._empty_f
 
-        n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, unique_topr, n_adm, n_awake_fm = self._run_predict_kernel(
-            features, pi_hat, next_sample, check_dq=(not self._dq_decided)
+        n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, n_adm = self._run_predict_kernel(
+            features, pi_hat, check_dq=(not self._dq_decided)
         )
         self._trace_seq += 1
         ungated = (not self.clustering_enabled) or (not self.has_partitioned) or (not self.gating_enabled)
@@ -1763,8 +1518,8 @@ class CLASP:
             features, s1_out, self._g_buf.copy(), self._yh_buf.copy(), adm_raw,
             (
                 False, self._trace_seq, ungated, n_nz_phi, n_nz_psi, dq_cont,
-                is_d_phi, is_d_psi, pi_hat, act_sc, adm_lbls, n_pred, unique_topr,
-                n_awake_fm, self._sing_start + self._n_active_sing,
+                is_d_phi, is_d_psi, pi_hat, act_sc, adm_lbls, n_pred,
+                self._sing_start + self._n_active_sing,
             ),
         )
 
@@ -1800,7 +1555,6 @@ class CLASP:
             self._trigger_watch_first = dict(entry)
 
     def _build_phase2_flags(self, ungated: bool, do_cal: bool, do_ema_mon: bool, do_scaler: bool, do_cooc: bool, fast_upd: bool) -> int:
-        cfg = self.config
         fl = (
             self._base_flags
             | (FL_DIAG_QUAD if self.use_diag_quad else 0)
@@ -1813,32 +1567,11 @@ class CLASP:
             | (FL_DO_COOC if do_cooc else 0)
             | (FL_FAST_UPD if fast_upd else 0)
         )
-        if self.has_partitioned and self.gating_enabled and cfg.use_eb_rt and (not self.global_replay_active):
-            fl |= FL_DO_EB
         if self.clustering_enabled and (not self.Q_rep) and self.has_partitioned and self.adaptive:
             fl |= FL_DO_STRUCT
             if self.gating_enabled and len(self._multi_cids) > 0:
                 fl |= FL_DO_MISS_MON
         return fl
-
-    def _update_fm_step(self, n_awake_fm: int, y_t: np.ndarray, n_nz_phi: int, is_dense_phi: bool, pi_hat: np.ndarray, sample_index: int) -> None:
-        cfg = self.config
-        assert self.fm_P_T is not None
-        probe_limit = cfg.fm_probe_steps if self.use_diag_quad else min(cfg.fm_probe_steps, 150)
-        fm_G_P_1d = self.fm_G_P if (self._opt_id == 0 and self.fm_G_P is not None) else self._empty_f
-        self.fm_alpha_P, self.fm_Z_P, any_slept = fm_update_full_nb(
-            self.fm_Q, self.fm_G_Q, self.fm_P_T, fm_G_P_1d,
-            self.fm_alpha_P, self.fm_Z_P,
-            self._feat_f, self._feat_i, n_nz_phi, is_dense_phi,
-            self._lbl_f, self._lbl_i, self._lbl_b, self._cl_offsets, y_t, pi_hat,
-            self._fm_s1, self._fm_fraw, self._fm_fclip, self._fm_delta,
-            self._fm_Ll, self._fm_Lf, self._fm_beta, self._fm_steps, self._fm_sleep, self._fm_smult,
-            self._fm_awake_buf, n_awake_fm, self._n_dormant,
-            cfg.use_fm_gate, probe_limit, sample_index, cfg.T_R, cfg.tau_rel_fm,
-            cfg.lr_lbl, cfg.mu_q, cfg.mu_p, cfg.beta_opt, cfg.eps_opt, self._opt_id, self._loss_id,
-        )
-        if any_slept and self._fm_slots_count > 0:
-            self._fm_next_wake = int(self._fm_sleep[: self._fm_slots_count].min())
 
     def learn_one(
         self,
@@ -1871,8 +1604,8 @@ class CLASP:
         if not self._initialized:
             self._ensure_initialized(features.size)
             pi_hat = self.cooc.marginals()[2] if self._loss_id == 1 else self._empty_f
-            n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, unique_topr, _, n_awake_fm = self._run_predict_kernel(
-                features, pi_hat, sample_index, check_dq=(not self._dq_decided)
+            n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, _ = self._run_predict_kernel(
+                features, pi_hat, check_dq=(not self._dq_decided)
             )
             ungated = True
             sing_end_pred = self._sing_start + self._n_active_sing
@@ -1885,7 +1618,7 @@ class CLASP:
             (
                 _, _, ungated, n_nz_phi, n_nz_psi, dq_cont,
                 is_d_phi, is_d_psi, pi_hat, act_sc, adm_lbls, n_pred,
-                unique_topr, n_awake_fm, sing_end_pred,
+                sing_end_pred,
             ) = tr_c
 
         # --- Fused Numba Step Learn (99.9% of steps finish BOTH Phase 1 + Phase 2 in ONE call!) ---
@@ -1910,13 +1643,10 @@ class CLASP:
             | FL_DO_COOC
             | (FL_FAST_UPD if fast_upd else 0)
         )
-        if self.has_partitioned:
-            if self.gating_enabled and cfg.use_eb_rt and (not self.global_replay_active):
-                fl |= FL_DO_EB
-            if self._can_ever_gate and self.clustering_enabled and (not self.Q_rep) and self.adaptive:
-                fl |= FL_DO_STRUCT
-                if self.gating_enabled and self._multi_cids:
-                    fl |= FL_DO_MISS_MON
+        if self.has_partitioned and self._can_ever_gate and self.clustering_enabled and (not self.Q_rep) and self.adaptive:
+            fl |= FL_DO_STRUCT
+            if self.gating_enabled and self._multi_cids:
+                fl |= FL_DO_MISS_MON
         ip[IP_FLAGS] = fl
         V_R = self._V_R if is_d_now else self._empty_2d
         V_T = self._V_T if not is_d_now else self._empty_2d
@@ -1930,7 +1660,7 @@ class CLASP:
             V_R, V_T, act_W_R, act_W_T,
             self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
             self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
-            H_pos, H_neg, self.cooc.D_mat, self.eb_gate.pmf,
+            H_pos, H_neg, self.cooc.D_mat,
             self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi, n_nz_psi,
         )
         if c_t < 0:
@@ -1940,7 +1670,7 @@ class CLASP:
                 V_R, V_T, act_W_R, act_W_T,
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                 self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
-                H_pos, H_neg, self.cooc.D_mat, self.eb_gate.pmf,
+                H_pos, H_neg, self.cooc.D_mat,
                 self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi, n_nz_psi,
             )
 
@@ -1962,7 +1692,6 @@ class CLASP:
                 self._partitioned_steps += 1
                 if self.gating_enabled:
                     self._gated_steps += 1
-                    self._unique_topr_admissions += unique_topr
                     if self._all_warm:
                         l_act = self.L - self._n_dormant
                         ratio = (act_sc + adm_lbls) / (l_act if l_act > 0 else 1)
@@ -1976,8 +1705,6 @@ class CLASP:
                     self._true_cluster_count += int(si[SI_NPOSK])
 
         if did_update:
-            if n_awake_fm > 0:
-                self._update_fm_step(n_awake_fm, y_t, n_nz_phi, is_d_phi, pi_hat, sample_index)
             self._live_activators_trained += act_u
             self._live_labels_trained += lbl_u
             if not ungated:
@@ -1991,9 +1718,9 @@ class CLASP:
                     self._activation_missed_clusters += n_pos_m - n_hit
                     self._false_positive_activated_clusters += n_adm - n_hit
         else:
-            n_pos_m, n_alarm_struct, n_bad_adm = self._learn_slow_path(
+            n_alarm_struct, n_bad_adm = self._learn_slow_path(
                 features, y_t, pos_labels, c_t, missed_cnt, q_t, n_alarm_drift,
-                ungated, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, n_awake_fm,
+                ungated, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat,
                 sing_end_pred, t_idx, sample_index, record_metrics,
             )
 
@@ -2017,15 +1744,6 @@ class CLASP:
             self.n_multi_obs += 1
             if self.clustering_enabled and (not self._init_attempted) and self.n_multi_obs == cfg.n_init:
                 self._next_adapt_t = t_idx
-
-        # Legacy v1 gate width ablation (only when use_eb_rt=False)
-        if (not cfg.use_eb_rt) and self.has_partitioned and self.gating_enabled and (not self.global_replay_active) and len(self._multi_cids) > 0:
-            n_m = len(self._multi_cids)
-            self.v1_fw += 1.0
-            self.v1_fwf += n_pos_m / n_m
-            a_hat = n_m * (self.v1_fwf / self.v1_fw)
-            if abs(a_hat - self.v1_r_t) > n_m * math.sqrt(math.log(500.0) / (2.0 * self.v1_fw)):
-                self.v1_r_t = max(1, min(n_m, int(round(a_hat))))
 
         # Causal online continuous-feature detection for auto diag_quad
         if not self._dq_decided:
@@ -2071,8 +1789,8 @@ class CLASP:
         self, features: np.ndarray, y_t: np.ndarray, pos_labels: np.ndarray, c_t: int,
         missed_cnt: int, q_t: float, n_alarm_drift: int, ungated: bool,
         n_nz_phi: int, n_nz_psi: int, is_d_phi: bool, is_d_psi: bool, pi_hat: np.ndarray,
-        n_awake_fm: int, sing_end_pred: int, t_idx: int, sample_index: int, record_metrics: bool,
-    ) -> Tuple[int, int, int]:
+        sing_end_pred: int, t_idx: int, sample_index: int, record_metrics: bool,
+    ) -> Tuple[int, int]:
         """Handles rare (~0.2%) steps: drift alarms, replay, dormant awakening, or AdaGrad."""
         cfg = self.config
         n_k = len(self._ordered_cids)
@@ -2157,8 +1875,8 @@ class CLASP:
             self._run_budgeted_replay(Q_active, pi_hat, sample_index)
 
         if did_replay and (not self.global_replay_active) and len(Q_active) < len(self._ordered_cids):
-            n_nz_phi, n_nz_psi, _, is_d_phi, is_d_psi, _, _, _, _, _, n_awake_fm = self._run_predict_kernel(
-                features, pi_hat, sample_index, check_dq=False
+            n_nz_phi, n_nz_psi, _, is_d_phi, is_d_psi, _, _, _, _ = self._run_predict_kernel(
+                features, pi_hat, check_dq=False
             )
 
         # Awaken any newly positive dormant labels (at most L times total)
@@ -2195,13 +1913,11 @@ class CLASP:
                     if (self._last_part_dormant - self._n_dormant) >= self._dorm_drop_thresh:
                         self._refresh_next_adapt_t()
 
-        n_pos_m = n_flush_struct = n_bad_adm = 0
+        n_flush_struct = n_bad_adm = 0
         do_cal = self.cal is not None and (not self.global_replay_active) and (not Q_active)
         do_scaler = (not global_reset) and (not self.global_replay_active)
 
         if (not Q_active) and self._opt_id != 2:
-            if n_awake_fm > 0:
-                self._update_fm_step(n_awake_fm, y_t, n_nz_phi, is_d_phi, pi_hat, sample_index)
             ip = self._iparams
             si = self._state_i
             si[SI_NAW] = n_aw
@@ -2221,7 +1937,7 @@ class CLASP:
                 V_R, V_T, act_W_R, act_W_T,
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                 self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
-                H_pos, H_neg, self.cooc.D_mat, self.eb_gate.pmf,
+                H_pos, H_neg, self.cooc.D_mat,
                 self._fparams, ip, self._state_f, si, n_nz_phi, n_nz_psi, c_t, q_t,
             )
             self._live_activators_trained += act_u
@@ -2238,8 +1954,6 @@ class CLASP:
                     self._false_positive_activated_clusters += n_adm - n_hit
         else:
             if not Q_active:
-                if n_awake_fm > 0:
-                    self._update_fm_step(n_awake_fm, y_t, n_nz_phi, is_d_phi, pi_hat, sample_index)
                 if do_cal and self.cal is not None:
                     self.cal.Z = float(self._state_f[SF_CAL_Z])
                     self.cal.advance_clock()
@@ -2252,28 +1966,21 @@ class CLASP:
                     if do_cal and self.cal is not None:
                         self.cal.add_all(self._g_buf, y_t, pos_labels)
                 else:
-                    n_pos_m = self._update_gated_adagrad_fallback(y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, do_cal, record_metrics, missed_cnt)
+                    self._update_gated_adagrad_fallback(y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, do_cal, record_metrics, missed_cnt)
             elif not self.global_replay_active:
                 live_cids = set(self._ordered_cids) - Q_active
                 if live_cids:
-                    n_pos_m = self._update_partial_live(live_cids, ungated, y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, record_metrics, missed_cnt)
+                    self._update_partial_live(live_cids, ungated, y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, record_metrics, missed_cnt)
 
             if do_scaler:
                 scaler_update_nb(features, self._feat_i, n_nz_phi, self._scaler_f, self._state_f)
             self._sync_cooc_from_state()
             self.cooc.update(pos_labels)
             self._sync_state_from_cooc()
-            if cfg.use_eb_rt and self.has_partitioned and self.gating_enabled and (not self.global_replay_active):
-                self.eb_gate.Z, self.eb_gate.w1, self.eb_gate.w2 = (
-                    float(self._state_f[SF_EB_Z]), float(self._state_f[SF_EB_W1]), float(self._state_f[SF_EB_W2])
-                )
-                self.eb_gate._obs, self.eb_gate.r_t = int(self._state_i[SI_EB_OBS]), int(self._state_i[SI_EB_RT])
-                self.eb_gate.update(n_pos_m)
-                self._sync_eb_to_state()
 
         if n_aw > 0:
             self._awakening_mask[aw_lbls] = False
-        return n_pos_m, n_flush_struct, n_bad_adm
+        return n_flush_struct, n_bad_adm
 
     # ------------------------------------------------------------------
     # Budgeted Chronological Replay (Numba-accelerated)
@@ -2297,7 +2004,7 @@ class CLASP:
                     if self.Q_rep[cid]:
                         self.Q_rep[cid].popleft()
                 xr, yr = self._unpack_replay_into_bufs(item)
-                n_nz_phi, n_nz_psi, _, _, is_d_psi, act_sc_r, lbl_sc_r, _, _, _, _ = self._run_predict_kernel(xr, pi_hat, sample_index)
+                n_nz_phi, n_nz_psi, _, _, is_d_psi, act_sc_r, lbl_sc_r, _, _ = self._run_predict_kernel(xr, pi_hat)
                 self._replayed_samples += 1
                 self._replayed_activators_scored += act_sc_r
                 self._replayed_labels_scored += lbl_sc_r
@@ -2331,7 +2038,7 @@ class CLASP:
                         V_R, V_T, act_W_R, act_W_T,
                         self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                         self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
-                        H_p, H_n, self.cooc.D_mat, self.eb_gate.pmf,
+                        H_p, H_n, self.cooc.D_mat,
                         self._fparams, ip, self._state_f, si, n_nz_phi, n_nz_psi, c_r, 1.0,
                     )
                     self._replayed_activator_updates += au
@@ -2541,14 +2248,14 @@ class CLASP:
             return
 
         self._sync_cooc_from_state()
-        _, N_now, pi_now = self.cooc.marginals()
+        _, _, pi_now = self.cooc.marginals()
         if full_due:
             if global_alarm and (t_idx - self.t_last_q_snap) >= (cfg.T_R // 2):
                 post_cut_recs = self._ring_post_cut_labels(q_t_cut)
                 self.cooc.apply_precut_decay_snap(post_cut_recs, t_idx, factor=4.0)
                 self._sync_state_from_cooc()
                 self.t_last_q_snap = t_idx
-                _, N_now, pi_now = self.cooc.marginals()
+                _, _, pi_now = self.cooc.marginals()
 
             trig = "initial" if init_due else ("global" if global_alarm else ("followup" if followup_due else "periodic"))
             if followup_due:
@@ -2592,7 +2299,7 @@ class CLASP:
             in_V = set(V_t)
             s_obs = [e for e in range(self.L) if (not self.dormant_mask[e]) and (e not in in_V)] + [c[0] for c in P_comm if len(c) == 1]
             dorm_sings = [[e] for e in self.dormant_mask.nonzero()[0].tolist()]
-            P_buck, buck_kinds = self._bucket_singletons(s_obs, N_now, pi_now)
+            P_buck, buck_kinds = self._bucket_singletons(s_obs, pi_now)
             P_prop = comm_multi + P_buck + dorm_sings
             prop_kinds = ["community"] * len(comm_multi) + buck_kinds + ["singleton"] * len(dorm_sings)
 
@@ -2658,8 +2365,6 @@ class CLASP:
         else:
             mean_ms = p99_ms = max_ms = 0.0
 
-        mean_beta_fm = float(self._fm_beta[: self._fm_slots_count].mean()) if (self.fm_P_T is not None and self._fm_slots_count > 0) else 0.0
-        final_r_t = (int(self._state_i[SI_EB_RT]) if self.config.use_eb_rt else self.v1_r_t) if (self.has_partitioned and self.gating_enabled) else 0
         n_comm = sum(1 for c in self._multi_cids if self.cluster_kind.get(c) == "community")
         n_buck = sum(1 for c in self._multi_cids if self.cluster_kind.get(c) == "bucket")
         cal_diag = self.cal.diagnostics() if self.cal is not None else {
@@ -2681,14 +2386,11 @@ class CLASP:
             "adwin_drifts": int(self._drift_events),
             "v2": {
                 "opt_mode": self.config.opt_mode, "cal_mode": self.config.cal_mode, "drift_mode": self.config.drift_mode,
-                "use_mech_a1": bool(self.use_mech_a1), "use_mech_a2": bool(self.use_mech_a2),
-                "use_diag_quad": bool(self.use_diag_quad), "fm_rank": int(self.fm_rank),
-                "mean_beta_fm": mean_beta_fm, "gating_enabled_final": bool(self.gating_enabled),
+                "use_mech_a1": bool(self.use_mech_a1), "use_diag_quad": bool(self.use_diag_quad),
+                "gating_enabled_final": bool(self.gating_enabled),
                 "has_partitioned": bool(self.has_partitioned), "t_init": self._t_init,
                 "pct_stream_partitioned": self._partitioned_steps / n_live,
                 "pct_stream_gated": self._gated_steps / n_live,
-                "final_r_t": int(final_r_t),
-                "unique_topr_per_step": self._unique_topr_admissions / max(1, self._gated_steps),
                 "n_communities_final": int(n_comm), "n_buckets_final": int(n_buck),
                 "n_singletons_final": len(self._single_cids), "n_dormant_final": int(self._n_dormant),
                 "sparse_cooc_edges_final": sparse_edges, "kappa_adm_final": float(self.kappa_adm),

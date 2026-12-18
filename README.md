@@ -5,9 +5,9 @@
 ## Core Architecture
 
 1. **Pillar 1 (`Mech A1`) — Community Activator-Logit Sharing:** Reuses each gated co-occurrence community's union activator log-odds inside member label logits at zero extra dot-product cost (strictly communities, detached stop-gradient, exact linear folding across partition changes).
-2. **Pillar 2 (`Mech A2` / `Cluster_QuadFM`) — Self-Gated Cluster-Shared Factorization Machine:** Causal online continuous-feature diagonal quadratic augmentation (`d <= 256`, `f_cont > 0.05` over the first 50 examples) plus per-cluster rank-$R$ sparse Factorization Machines ($O(R \cdot \mathrm{nnz}(\mathbf{x}_t))$) with zero-initialized signed label heads and a scale-free online relative log-loss gate $\beta^{\text{fm}}_{t,c} \in [0, 1]$ (`tau_rel_fm = 0.03`, with linear-stream fast-skip for $d > 256$).
-3. **Pillar 3 (`Mech C-v2 + D-v2`) — Aligned Rare Bucketing & Unified `AdaGrad-Norm`:** Zero-cost dormant unseen-label pool (`b_init = -1.0`), sublinear $O(|\mathcal{S}_t|)$ `asc_pi` inverted-index feature-aligned rare bucketing ($\tau_{\text{sim}} = 0.25$), recall-boosted activators with debiased smooth Jaccard softmax-OR transfer, live-measured hysteresis gating guard (`active L >= 24`, `ScoreRatio < 0.70 / 0.80`), and Mean-Coordinate Lazy Discounted-Sum `AdaGrad-Norm` ($O(L)$ extra memory) with Bottou $O(1)$ lazy decoupled L2.
-4. **Pillar 4 — Numba-Fused Hot Path, Ratchet-Free Calibration & Cluster-Local Drift:** 2-call Numba LLVM-compiled predict/learn kernels (`clasp_kernels.py`), single shared per-coordinate `SparseRMSScalerV2`, exact $O(|Y_t|^2)$ lazy-decayed sparse co-occurrence ($\lambda_{\text{co}} = 10^{-3}$) with Empirical-Bayes smoothed Ochiai and $4\times$ pre-cut structural snap, unified one-sided `ADWINV2` structural monitors, scale-invariant EB-CDF quantile gate width $r_t$, Numba-compiled $O(L \cdot G)$ lazy-histogram threshold calibration (`v2_flat` default, `v2_hier` and `none` available), and two-tier cluster-local F1-`ADWINV2` with chronological budgeted replay.
+2. **Pillar 2 (`DiagQuad`) — Causal Continuous Diagonal Quadratic Augmentation:** Automatically detects continuous-feature streams (`d <= 256`, `f_cont > 0.05` over the first 50 examples) and appends squared scaled coordinates without peeking ahead.
+3. **Pillar 3 — Dormant Pool, Rare-Label Bucketing & Unified `AdaGrad-Norm`:** Zero-cost dormant unseen-label pool (`b_init = -1.0`), frequency-budgeted rare-label bucketing (`bucketing_mode="freq"`, `bucket_max=16`), debiased threshold gating (`tau_g = 0.12`, recall-boosted `act_pos_weight = True`, smooth Jaccard softmax-OR transfer, missed-positive recovery), live-measured hysteresis gating guard (`active L >= 24`, `ScoreRatio < 0.70 / 0.80`), and Mean-Coordinate Lazy Discounted-Sum `AdaGrad-Norm` ($O(L)$ extra memory) with Bottou $O(1)$ lazy decoupled L2.
+4. **Pillar 4 — Numba-Fused Hot Path, Ratchet-Free Calibration & Cluster-Local Drift:** 2-call Numba LLVM-compiled predict/learn kernels (`clasp_kernels.py`), single shared per-coordinate `SparseRMSScalerV2`, exact $O(|Y_t|^2)$ lazy-decayed sparse co-occurrence ($\lambda_{\text{co}} = 10^{-3}$) with Empirical-Bayes smoothed Ochiai and $4\times$ pre-cut structural snap, unified one-sided `ADWINV2` structural monitors, Numba-compiled $O(L \cdot G)$ lazy-histogram threshold calibration (`v2_flat` default, `v2_hier` and `none` available), and two-tier cluster-local F1-`ADWINV2` with chronological budgeted replay.
 
 ## Installation
 
@@ -46,8 +46,7 @@ python run_clasp.py --datasets-path datasets/real --dataset Scene
 | --- | --- |
 | Default Lean CLASP v2 (`AdaGrad-Norm`, `v2_flat`) | *(default)* |
 | Confounder-free matched `BR_AdaNorm` control | `--flat-br` |
-| Capacity-matched global FM control | `--partition-mode flat --disable-mech-a1` |
-| Zero-calibration control (`P6-6`) | `--cal-mode none` |
+| Zero-calibration control | `--cal-mode none` |
 | Hierarchical cluster-prior calibration | `--cal-mode v2_hier` |
 | Size-matched random cluster control | `--random-label-clusters` |
 | Fixed partition after warm-up | `--partition-mode frozen` |
