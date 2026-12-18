@@ -7,3 +7,9 @@ datasets/
 *.docx
 *.png
 .DS_Store
+outputs/
+output/
+tests/
+__pycache__/
+benchmarks_v2/
+experiments/

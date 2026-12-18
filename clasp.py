@@ -1,6 +1,5 @@
-"""Public classifiers and configuration for CLASP."""
+"""Public classifier and configuration facade for Lean CLASP v2."""
 
-from clasp_hierarchy import TwoStageCLASP, TwoStageConfig
-from clasp_selective import CLASP, selective_config
+from clasp_model import CLASP, CLASPConfig, PredictionTrace, flat_br_config
 
-__all__ = ["CLASP", "TwoStageCLASP", "TwoStageConfig", "selective_config"]
+__all__ = ["CLASP", "CLASPConfig", "PredictionTrace", "flat_br_config"]
