@@ -55,7 +55,6 @@ def compact_model_diagnostics(
         "pct_stream_partitioned": float(v2.get("pct_stream_partitioned", 0.0)),
         "pct_stream_gated": float(v2.get("pct_stream_gated", 0.0)),
         "gating_enabled_final": bool(v2.get("gating_enabled_final", False)),
-        "use_diag_quad": bool(v2.get("use_diag_quad", False)),
         "kappa_adm_final": float(v2.get("kappa_adm_final", 1.5)),
         "gate_recall_cluster": float(error.get("gate_recall_cluster", 1.0)),
         "gate_recall_label": float(error.get("gate_recall_label", 1.0)),

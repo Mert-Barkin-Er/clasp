@@ -70,7 +70,7 @@ def experiment_variant(config: CLASPConfig) -> str:
         part = "adaptive-clusters"
     a1 = "a1-on" if (config.use_mech_a1 and config.partition_mode != "flat") else "a1-off"
     return (
-        "clasp-v2_%s_%s_opt-%s_cal-%s_drift-%s_buck-%s_dq-%s_seed%d"
+        "clasp-v2_%s_%s_opt-%s_cal-%s_drift-%s_buck-%s_seed%d"
         % (
             part,
             a1,
@@ -78,7 +78,6 @@ def experiment_variant(config: CLASPConfig) -> str:
             config.cal_mode,
             config.drift_mode,
             config.bucketing_mode,
-            config.diag_quad_mode,
             config.random_state,
         )
     )
@@ -368,7 +367,6 @@ def run_experiment_stream(
             "bucket_max": model.config.bucket_max,
             "burn_in": model.config.burn_in,
             "use_mech_a1": bool(v2["use_mech_a1"]),
-            "diag_quad_mode": model.config.diag_quad_mode,
             "loss_mode": model.config.loss_mode,
             "threshold_history_observations": thresholds["history_size"],
             "threshold_history_capacity": thresholds["history_capacity"],
@@ -476,12 +474,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Disable Pillar 1 (Mech A1 community activator-logit sharing).",
     )
-    parser.add_argument(
-        "--diag-quad-mode",
-        choices=("auto", "on", "off"),
-        default="auto",
-        help="Continuous diagonal quadratic augmentation mode (default: auto).",
-    )
 
     # --- Bucketing, gating, calibration & drift ---
     parser.add_argument(
@@ -505,7 +497,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--disable-cost-gate",
         action="store_true",
-        help="Disable live-measured small-L / ScoreRatio hysteresis gating guard.",
+        help="Disable scale-free ScoreRatio hysteresis gating guard.",
     )
     parser.add_argument(
         "--disable-dormant",
@@ -582,7 +574,6 @@ def config_from_args(args: argparse.Namespace) -> CLASPConfig:
         return flat_br_config(
             opt_mode=args.opt_mode,
             loss_mode=args.loss_mode,
-            diag_quad_mode=args.diag_quad_mode,
             cal_mode=args.cal_mode,
             drift_mode=args.drift_mode,
             use_dormant=not args.disable_dormant,
@@ -592,7 +583,6 @@ def config_from_args(args: argparse.Namespace) -> CLASPConfig:
         partition_mode=args.partition_mode,
         random_label_clusters=args.random_label_clusters,
         use_mech_a1=not args.disable_mech_a1,
-        diag_quad_mode=args.diag_quad_mode,
         use_dormant=not args.disable_dormant,
         bucketing_mode=args.bucketing_mode,
         bucket_max=args.bucket_max,

@@ -2,8 +2,8 @@
 
 Both ``CLASP_v2`` and matched ``BR_AdaNorm`` execute on the exact same
 Numba LLVM-compiled 2-call packed-state engine (``clasp_kernels.py``):
-  - Dense streams use cluster-contiguous row-major ``V_R`` ``(L, d_psi)``.
-  - Sparse streams use cluster-contiguous col-major ``V_T`` ``(d_psi, L)``.
+  - Dense streams use cluster-contiguous row-major ``V_R`` ``(L, d_raw)``.
+  - Sparse streams use cluster-contiguous col-major ``V_T`` ``(d_raw, L)``.
   - Offline graph partitioning uses Numba CSR Louvain + Numba k-means++.
 """
 
@@ -35,8 +35,8 @@ from clasp_kernels import (
     AI_ADMS, AI_AGE, AI_MOBS, AI_POSS,
     DF_ABS, DF_ABT, DF_ABV, DF_EF, DF_ES, DF_WTOT, DF_WVAR,
     DI_ABN, DI_DEN, DI_FIDX, DI_NA, DI_NB, DI_PCNT, DI_TCH, DI_TCUT, DI_TP, DI_WWID,
-    FL_ACT_POSW, FL_ADM_ONLY_S1, FL_CHECK_DQ, FL_COUPLED, FL_DENSE, FL_DENSE_PAIRS,
-    FL_DIAG_QUAD, FL_DO_CAL, FL_DO_COOC, FL_DO_EMA_MON, FL_DO_MISS_MON,
+    FL_ACT_POSW, FL_ADM_ONLY_S1, FL_COUPLED, FL_DENSE, FL_DENSE_PAIRS,
+    FL_DO_CAL, FL_DO_COOC, FL_DO_EMA_MON, FL_DO_MISS_MON,
     FL_DO_SCALER, FL_DO_STRUCT, FL_FAST_UPD, FL_GATED, FL_MECH_A1, FL_MULTI_DORM,
     FL_TRACK_PAIRS,
     FP_BETA, FP_DLTDRF, FP_DLTLOC, FP_DLTMAR, FP_EPS, FP_L2, FP_LRA, FP_LRL, FP_LTAUG, FP_MONG, FP_MONG2, FP_MUSH,
@@ -54,7 +54,7 @@ from clasp_kernels import (
     step_learn_nb,
     step_predict_nb,
     step_update_only_nb,
-    transform_and_psi_nb,
+    transform_phi_nb,
     warmup_all_kernels,
 )
 
@@ -88,19 +88,12 @@ class CLASPConfig:
     use_mech_a1: bool = True
     mu_sh: float = 0.005
 
-    # Pillar 2: Causal Continuous Diagonal Quadratic Augmentation
-    diag_quad_mode: str = "auto"  # "auto", "on", "off"
-    diag_quad_detect_steps: int = 50
-    diag_quad_max_features: int = 256
-    diag_quad_cont_threshold: float = 0.05
-
-    # Pillar 3: Dormant Pool, Rare-Label Bucketing, Gating Guard, Base Learner
+    # Pillar 2: Dormant Pool, Rare-Label Bucketing, Scale-Free Gating Guard, Base Learner
     use_dormant: bool = True
     b_init: float = -1.0
     bucketing_mode: str = "freq"  # "freq", "none"
     bucket_max: int = 16
     use_cost_gate: bool = True
-    L_gate: int = 24
     eta_on: float = 0.70
     eta_off: float = 0.80
     opt_mode: str = "adagrad_norm"  # "adagrad_norm", "adagrad", "sgd"
@@ -164,7 +157,6 @@ class CLASPConfig:
     def __post_init__(self) -> None:
         valid = {
             "partition_mode": {"adaptive", "frozen", "flat"},
-            "diag_quad_mode": {"auto", "on", "off"},
             "opt_mode": {"adagrad_norm", "adagrad", "sgd"},
             "loss_mode": {"bce", "cb_bce", "asl_lite"},
             "cal_mode": {"v2_flat", "v2_hier", "none"},
@@ -244,15 +236,12 @@ class PredictionTrace:
             "trace_seq": tc[1],
             "ungated": tc[2],
             "n_nz_phi": tc[3],
-            "n_nz_psi": tc[4],
-            "dq_cont": tc[5],
-            "is_d_phi": tc[6],
-            "is_d_psi": tc[7],
-            "pi_hat": tc[8],
-            "act_scored_count": tc[9],
-            "admitted_labels": tc[10],
-            "n_pred": tc[11],
-            "sing_end_pred": tc[12],
+            "is_d_phi": tc[4],
+            "pi_hat": tc[5],
+            "act_scored_count": tc[6],
+            "admitted_labels": tc[7],
+            "n_pred": tc[8],
+            "sing_end_pred": tc[9],
         }
 
     @property
@@ -299,8 +288,7 @@ class CLASP:
         self.rng = np.random.default_rng(cfg.random_state)
         self.clustering_enabled = cfg.partition_mode != "flat"
         self.adaptive = cfg.partition_mode == "adaptive"
-        self._can_ever_gate = (not cfg.use_cost_gate) or (L >= cfg.L_gate)
-        self._T_R_periodic = max(cfg.T_R, 2 * L) if L > 512 else (2 * cfg.T_R if not self._can_ever_gate else cfg.T_R)
+        self._T_R_periodic = max(cfg.T_R, 2 * L) if L > 512 else cfg.T_R
         self._dorm_drop_thresh = max(16, int(0.15 * L))
         self._dorm_per_lim = min(cfg.T_R, max(1000, L))
         self._n_multi = 0
@@ -312,20 +300,15 @@ class CLASP:
         self._drift_id = 0 if cfg.drift_mode == "none" else (1 if cfg.drift_mode == "local_f1" else 2)
         self._logit_tau_g = math.log(max(1e-6, cfg.tau_g) / max(1e-6, 1.0 - cfg.tau_g))
 
-        # Stream dimensions & online diag_quad detection
+        # Stream dimensions & online scaler
         self._initialized = False
         self.n_features: Optional[int] = None
         self.d_raw = 0
-        self.d_psi = 0
         self.samples_seen = 0
         self._trace_seq = 0
-        self.use_diag_quad = cfg.diag_quad_mode == "on"
-        self._dq_decided = cfg.diag_quad_mode != "auto"
-        self._dq_nz_count = 0
-        self._dq_cont_count = 0
         self.scaler: Optional[SparseRMSScalerV2] = None
 
-        # Cluster-contiguous dual layout: "R" (L, d_psi) dense / "T" (d_psi, L) sparse
+        # Cluster-contiguous dual layout: "R" (L, d_raw) dense / "T" (d_raw, L) sparse
         self._layout = "T"
         self._V_R: Optional[np.ndarray] = None
         self._V_T: Optional[np.ndarray] = None
@@ -493,12 +476,12 @@ class CLASP:
         self._next_adapt_t = (cfg.T_init - 1) if self.clustering_enabled else (1 << 60)
 
         self._scaler_f = np.zeros((3, 0), dtype=np.float64)
-        self._feat_f = np.zeros((4, 0), dtype=np.float64)
-        self._feat_i = np.zeros((2, 0), dtype=np.int64)
+        self._feat_f = np.zeros((2, 0), dtype=np.float64)
+        self._feat_i = np.zeros(0, dtype=np.int64)
         self._xr_buf = np.empty(0, dtype=np.float64)
         self._yr_buf = np.zeros(L, dtype=np.int8)
-        self._phi_buf = self._psi_buf = self._phi_nz_buf = self._psi_nz_buf = self._empty_f
-        self._nz_phi_buf = self._nz_psi_buf = self._empty_i
+        self._phi_buf = self._phi_nz_buf = self._empty_f
+        self._nz_phi_buf = self._empty_i
 
         # Diagnostics counters
         self._partition_changes = self._structural_drifts = self._drift_events = 0
@@ -636,20 +619,16 @@ class CLASP:
             return
         cfg = self.config
         self.n_features = self.d_raw = int(d)
-        if cfg.diag_quad_mode == "auto" and self.d_raw > cfg.diag_quad_max_features:
-            self.use_diag_quad = False
-            self._dq_decided = True
-        self.d_psi = 2 * self.d_raw if self.use_diag_quad else self.d_raw
         self.scaler = SparseRMSScalerV2(d=self.d_raw, decay_rate=cfg.scaler_decay, floor=cfg.scaler_floor, clip=cfg.scaler_clip)
         self._scaler_f = np.zeros((3, self.d_raw), dtype=np.float64)
         self._scaler_f[0] = 1.0
         self.scaler.inv_rms = self._scaler_f[0]
         self.scaler.c_tilde = self._scaler_f[1]
         self.scaler.v_tilde = self._scaler_f[2]
-        self._V_T = np.zeros((self.d_psi, self.L), dtype=np.float64)
+        self._V_T = np.zeros((self.d_raw, self.L), dtype=np.float64)
         self._layout = "T"
         if cfg.opt_mode == "adagrad":
-            self.G_v = np.zeros((self.d_psi, self.L), dtype=np.float64)
+            self.G_v = np.zeros((self.d_raw, self.L), dtype=np.float64)
         self._alloc_feature_buffers()
         r_max = max(1, cfg.R_max)
         cap_y = min(self.L, 64)
@@ -667,14 +646,11 @@ class CLASP:
 
     def _alloc_feature_buffers(self) -> None:
         self._xr_buf = np.zeros(self.d_raw, dtype=np.float64)
-        self._feat_f = np.zeros((4, self.d_psi), dtype=np.float64)
-        self._feat_i = np.zeros((2, self.d_psi), dtype=np.int64)
-        self._phi_buf = self._feat_f[0, : self.d_raw]
-        self._psi_buf = self._feat_f[1]
-        self._phi_nz_buf = self._feat_f[2, : self.d_raw]
-        self._psi_nz_buf = self._feat_f[3]
-        self._nz_phi_buf = self._feat_i[0, : self.d_raw]
-        self._nz_psi_buf = self._feat_i[1]
+        self._feat_f = np.zeros((2, self.d_raw), dtype=np.float64)
+        self._feat_i = np.zeros(self.d_raw, dtype=np.int64)
+        self._phi_buf = self._feat_f[0]
+        self._phi_nz_buf = self._feat_f[1]
+        self._nz_phi_buf = self._feat_i
 
     def _refresh_act_w_pos_cache(self) -> None:
         n_m = self._act_pi_ema.size
@@ -698,21 +674,6 @@ class CLASP:
         p = min(0.99, max(1e-4, float(self._act_pi_ema[slot])))
         return min(5.0, max(1.0, (1.0 - p) / p))
 
-    def _enable_diag_quad_online(self) -> None:
-        if self.use_diag_quad or not self._initialized:
-            return
-        prev = self._layout
-        self._set_layout("T")
-        assert self._V_T is not None
-        self.use_diag_quad = True
-        self.d_psi = 2 * self.d_raw
-        self._V_T = np.ascontiguousarray(np.vstack([self._V_T, np.zeros((self.d_raw, self.L), dtype=np.float64)]))
-        if self.config.opt_mode == "adagrad" and self.G_v is not None:
-            self.G_v = np.ascontiguousarray(np.vstack([self.G_v, np.zeros((self.d_raw, self.L), dtype=np.float64)]))
-        self._alloc_feature_buffers()
-        if prev == "R":
-            self._set_layout("R")
-
     def _compute_softmax_transfer(
         self, members: List[int], pi_hat: np.ndarray, V_R_raw: Optional[np.ndarray] = None
     ) -> Tuple[np.ndarray, float]:
@@ -728,10 +689,10 @@ class CLASP:
             a_tr = wt @ V_R_raw[p_idx]
         elif self._layout == "R":
             assert self._V_R is not None
-            a_tr = wt @ self._V_R[p_idx, : self.d_raw]
+            a_tr = wt @ self._V_R[p_idx]
         else:
             assert self._V_T is not None
-            a_tr = self._V_T[: self.d_raw, p_idx] @ wt
+            a_tr = self._V_T[:, p_idx] @ wt
         w_ap = min(5.0, max(1.0, (1.0 - pi_c) / pi_c)) if self.config.act_pos_weight else 1.0
         xi_deb = max(-2.5, math.log(pi_c / (1.0 - pi_c)))
         return a_tr, xi_deb + math.log(w_ap)
@@ -739,15 +700,15 @@ class CLASP:
     # ------------------------------------------------------------------
     # Rare Fallbacks: Coordinate AdaGrad & Partial Live During Local Replay
     # ------------------------------------------------------------------
-    def _update_subset_numpy(self, idx: np.ndarray, g1: np.ndarray, n_nz_psi: int, is_dense_psi: bool) -> None:
+    def _update_subset_numpy(self, idx: np.ndarray, g1: np.ndarray, n_nz_phi: int, is_dense_phi: bool) -> None:
         cfg = self.config
         lr = cfg.lr_lbl
         self.b_lbl[idx] -= lr * g1
-        if n_nz_psi == 0:
+        if n_nz_phi == 0:
             return
-        psi = self._psi_buf if self.use_diag_quad else self._phi_buf
-        nz = self._nz_psi_buf[:n_nz_psi] if self.use_diag_quad else self._nz_phi_buf[:n_nz_psi]
-        psi_nz = self._psi_nz_buf[:n_nz_psi] if self.use_diag_quad else self._phi_nz_buf[:n_nz_psi]
+        phi = self._phi_buf
+        nz = self._nz_phi_buf[:n_nz_phi]
+        phi_nz = self._phi_nz_buf[:n_nz_phi]
         p_idx = self._inv_perm[idx]
 
         if cfg.opt_mode == "adagrad":
@@ -760,8 +721,8 @@ class CLASP:
                 self.G_v[:, bi] /= self.Z_v[None, bi]
                 self.Z_v[bi] = 1.0
             z_row = self.Z_v[None, idx]
-            g_mat = (psi_nz[:, None] * g1) if not is_dense_psi else (psi[:, None] * g1)
-            if not is_dense_psi:
+            g_mat = (phi_nz[:, None] * g1) if not is_dense_phi else (phi[:, None] * g1)
+            if not is_dense_phi:
                 ix_g, ix_v = np.ix_(nz, idx), np.ix_(nz, p_idx)
                 gn = self.G_v[ix_g] + z_row * (g_mat * g_mat)
                 self.G_v[ix_g] = gn
@@ -776,7 +737,7 @@ class CLASP:
                 self.alpha_v[si] = 1.0
             return
 
-        mean_sq = float(np.dot(psi_nz, psi_nz)) / max(1, n_nz_psi) if not is_dense_psi else float(np.dot(psi, psi)) / max(1, self.d_psi)
+        mean_sq = float(np.dot(phi_nz, phi_nz)) / max(1, n_nz_phi) if not is_dense_phi else float(np.dot(phi, phi)) / max(1, n_nz_phi)
         al = self.alpha_v[idx] * (1.0 - lr * cfg.l2)
         self.alpha_v[idx] = al
         if cfg.opt_mode == "adagrad_norm":
@@ -793,29 +754,29 @@ class CLASP:
             step = (lr / al) * g1
         if self._layout == "R":
             assert self._V_R is not None
-            self._V_R[p_idx] -= step[:, None] * psi
+            self._V_R[p_idx] -= step[:, None] * phi
         else:
             assert self._V_T is not None
-            if not is_dense_psi:
-                self._V_T[np.ix_(nz, p_idx)] -= psi_nz[:, None] * step
+            if not is_dense_phi:
+                self._V_T[np.ix_(nz, p_idx)] -= phi_nz[:, None] * step
             else:
-                self._V_T[:, p_idx] -= psi[:, None] * step
+                self._V_T[:, p_idx] -= phi[:, None] * step
 
-    def _update_missed_or_new_numpy(self, idx: np.ndarray, y_t: np.ndarray, n_nz_psi: int, is_dense_psi: bool, pi_hat: np.ndarray) -> None:
+    def _update_missed_or_new_numpy(self, idx: np.ndarray, y_t: np.ndarray, n_nz_phi: int, is_dense_phi: bool, pi_hat: np.ndarray) -> None:
         if idx.size == 0:
             return
-        psi = self._psi_buf if self.use_diag_quad else self._phi_buf
-        nz = self._nz_psi_buf[:n_nz_psi] if self.use_diag_quad else self._nz_phi_buf[:n_nz_psi]
-        psi_nz = self._psi_nz_buf[:n_nz_psi] if self.use_diag_quad else self._phi_nz_buf[:n_nz_psi]
+        phi = self._phi_buf
+        nz = self._nz_phi_buf[:n_nz_phi]
+        phi_nz = self._phi_nz_buf[:n_nz_phi]
         p_idx = self._inv_perm[idx]
-        if n_nz_psi == 0:
+        if n_nz_phi == 0:
             dots = np.zeros(idx.size, dtype=np.float64)
         elif self._layout == "R":
             assert self._V_R is not None
-            dots = self._V_R[p_idx] @ psi
+            dots = self._V_R[p_idx] @ phi
         else:
             assert self._V_T is not None
-            dots = (psi_nz @ self._V_T[nz][:, p_idx]) if not is_dense_psi else (psi @ self._V_T[:, p_idx])
+            dots = (phi_nz @ self._V_T[nz][:, p_idx]) if not is_dense_phi else (phi @ self._V_T[:, p_idx])
         p_raw = sigmoid(self.alpha_v[idx] * dots + self.b_lbl[idx])
         y_sub = y_t[idx]
         if self._loss_id == 0:
@@ -826,7 +787,7 @@ class CLASP:
             g1 = np.where(y_sub == 1, w_pos * (p_raw - 1.0), p_raw)
         else:
             g1 = np.where(y_sub == 1, p_raw - 1.0, (p_raw * p_raw) * p_raw)
-        self._update_subset_numpy(idx, g1, n_nz_psi, is_dense_psi)
+        self._update_subset_numpy(idx, g1, n_nz_phi, is_dense_phi)
 
     def _update_activators_numpy(self, slots: np.ndarray, err_a: np.ndarray, n_nz_phi: int, is_dense_phi: bool) -> None:
         cfg = self.config
@@ -941,7 +902,7 @@ class CLASP:
                 continue
             a_eff = self._act_alpha[slot] * self._act_W_T_arr[:, slot]
             xi_deb = float(self._act_xi[slot]) - math.log(self._act_w_pos_slot(slot))
-            self._V_T[: self.d_raw, self._inv_perm[sel]] += a_eff[:, None] * (self.alpha_sh[sel] / self.alpha_v[sel])
+            self._V_T[:, self._inv_perm[sel]] += a_eff[:, None] * (self.alpha_sh[sel] / self.alpha_v[sel])
             self.b_lbl[sel] += self.alpha_sh[sel] * xi_deb
             self.alpha_sh[sel] = self.G_sh[sel] = 0.0
         if prev == "R":
@@ -956,13 +917,10 @@ class CLASP:
             self.gating_enabled = True
             return
         L_act = self.L - self._n_dormant
-        if L_act < cfg.L_gate:
-            if self.gating_enabled:
-                self._fold_mech_a1_all()
-            self.gating_enabled = False
-            return
         if self.gating_enabled:
-            if periodic_live_check and self._sr_warm_init and self._all_warm and self.score_ratio_ema >= cfg.eta_off:
+            if len(self._multi_cids) == 0 or (
+                periodic_live_check and self._sr_warm_init and self._all_warm and self.score_ratio_ema >= cfg.eta_off
+            ):
                 self._fold_mech_a1_all()
                 self.gating_enabled = False
         else:
@@ -992,8 +950,7 @@ class CLASP:
 
         cfg = self.config
         prev_layout = self._layout
-        can_gate = self._can_ever_gate
-        act_W_old = self._act_W_T if can_gate else None
+        act_W_old = self._act_W_T
 
         # O(L) exact Jaccard overlap discovery
         old_sizes = {cid: len(m) for cid, m in self.cluster_members.items()}
@@ -1038,10 +995,10 @@ class CLASP:
                         scale = self.alpha_sh[ell] / self.alpha_v[ell]
                         if prev_layout == "R":
                             assert self._V_R is not None
-                            self._V_R[p_old, : self.d_raw] += scale * a_eff
+                            self._V_R[p_old] += scale * a_eff
                         else:
                             assert self._V_T is not None
-                            self._V_T[: self.d_raw, p_old] += scale * a_eff
+                            self._V_T[:, p_old] += scale * a_eff
                         self.b_lbl[ell] += self.alpha_sh[ell] * xi_deb
                         self.alpha_sh[ell] = self.G_sh[ell] = 0.0
 
@@ -1053,16 +1010,16 @@ class CLASP:
         old_df = self._drift_f[:, :old_n_k].copy()
         old_di = self._drift_i[:, :old_n_k].copy()
         old_adw_c = self._adw_b[:old_n_k].copy() if old_n_k > 1 else None
-        old_miss_df = self._drift_f[:, self.L + 2 : self.L + 2 + old_multi_count].copy() if (can_gate and old_multi_count > 0) else None
-        old_miss_di = self._drift_i[:, self.L + 2 : self.L + 2 + old_multi_count].copy() if (can_gate and old_multi_count > 0) else None
-        old_adw_miss = self._adw_b[self.L + 2 : self.L + 2 + old_multi_count].copy() if (can_gate and old_multi_count > 0) else None
+        old_miss_df = self._drift_f[:, self.L + 2 : self.L + 2 + old_multi_count].copy() if old_multi_count > 0 else None
+        old_miss_di = self._drift_i[:, self.L + 2 : self.L + 2 + old_multi_count].copy() if old_multi_count > 0 else None
+        old_adw_miss = self._adw_b[self.L + 2 : self.L + 2 + old_multi_count].copy() if old_multi_count > 0 else None
         self._drift_f[:, : self.L] = 0.0
         self._drift_i[:, : self.L] = 0
         self._drift_f[:, self.L + 1 :] = 0.0
         self._drift_i[:, self.L + 1 :] = 0
-        old_act_f = self._act_f.copy() if can_gate else None
-        old_act_i = self._act_i.copy() if can_gate else None
-        old_act_G_2d = self._act_G_2d if can_gate else None
+        old_act_f = self._act_f.copy()
+        old_act_i = self._act_i.copy()
+        old_act_G_2d = self._act_G_2d
 
         new_members: Dict[int, List[int]] = {}
         new_arrs: Dict[int, np.ndarray] = {}
@@ -1078,13 +1035,13 @@ class CLASP:
         adm_copy_pairs: List[Tuple[int, int]] = []
         new_lr: Dict[int, int] = {}
         V_R_raw: Optional[np.ndarray] = None
-        if can_gate and cfg.use_transfer and prev_layout == "T" and self._V_T is not None:
+        if cfg.use_transfer and prev_layout == "T" and self._V_T is not None:
             n_new_multi = sum(
                 1 for ni, c in enumerate(new_clusters)
                 if len(c) >= 2 and not (ni in new_to_old and new_to_old[ni][1] == 1.0 and new_to_old[ni][0] in old_slot_map)
             )
             if n_new_multi > 16:
-                V_R_raw = np.ascontiguousarray(self._V_T[: self.d_raw, :].T)
+                V_R_raw = np.ascontiguousarray(self._V_T.T)
 
         for ni, (members, kind) in enumerate(zip(new_clusters, new_kinds)):
             is_multi = len(members) >= 2
@@ -1118,12 +1075,9 @@ class CLASP:
             new_l2slot[m_arr] = slot_new
             comm_l.append(kind == "community")
 
-            if not can_gate:
-                continue
-
             old_slot = old_slot_map.get(cid)
             if j_val >= cfg.rho_keep and old_slot is not None and act_W_old is not None:
-                assert old_act_f is not None and old_act_i is not None and old_miss_df is not None and old_miss_di is not None and old_adw_miss is not None
+                assert old_miss_df is not None and old_miss_di is not None and old_adw_miss is not None
                 if j_val == 1.0:
                     w_cols.append(act_W_old[:, old_slot].copy())
                     alpha_l.append(float(old_act_f[AF_ALPHA, old_slot]))
@@ -1165,7 +1119,7 @@ class CLASP:
 
         # Refine initial cluster firing rates pi_l for newly formed clusters from circular ring (exact union rate)
         rlen_now = int(self._state_i[SI_RLEN])
-        if can_gate and len(new_multi_cids) > 0 and rlen_now >= 20:
+        if len(new_multi_cids) > 0 and rlen_now >= 20:
             n_m_tmp = len(new_multi_cids)
             pres_set = {dst_s for dst_s, _ in adm_copy_pairs}
             if len(pres_set) < n_m_tmp:
@@ -1260,44 +1214,37 @@ class CLASP:
         self._stage1_buf = np.ones(len(new_ordered_cids), dtype=np.float64)
         self._ones_stage1 = np.ones(len(new_ordered_cids), dtype=np.float64)
         self._ones_stage1.setflags(write=False)
-        if can_gate:
-            self._adm_mon = BatchEBMonitor(n_m, check_period=cfg.adwin_clock)
-            self._state_i[SI_ADM_TICK] = 0
-            self._act_G_2d = np.ascontiguousarray(np.column_stack(g_cols), dtype=np.float64) if (cfg.opt_mode == "adagrad" and n_m > 0) else None
-            self._alloc_act_state(n_m)
-            self._fparams[FP_DLTLOC] = 0.002 / max(1, n_m)
-            if n_m > 0:
-                assert old_act_f is not None and old_act_i is not None
-                W_act_T = np.ascontiguousarray(np.column_stack(w_cols), dtype=np.float64)
-                if prev_layout == "R":
-                    self._act_W_R_arr, self._act_W_T_arr = np.ascontiguousarray(W_act_T.T), None
-                else:
-                    self._act_W_T_arr, self._act_W_R_arr = W_act_T, None
-                self._act_alpha[:] = alpha_l
-                self._act_xi[:] = xi_l
-                if cfg.opt_mode == "adagrad_norm":
-                    self._act_f[AF_G, :] = g_cols
-                self._act_Z[:] = z_l
-                self._act_age[:] = age_l
-                self._act_pi_ema[:] = pi_l
-                self._act_adm_ema[:] = adm_l
-                self._act_is_comm[:] = comm_l
-                self._multi_sizes[:] = [len(new_members[c]) for c in new_multi_cids]
-                for dst_s, src_s in adm_copy_pairs:
-                    self._act_f[AF_MW1, dst_s] = old_act_f[AF_MW1, src_s]
-                    self._act_f[AF_MW2, dst_s] = old_act_f[AF_MW2, src_s]
-                    self._act_f[AF_MWV, dst_s] = old_act_f[AF_MWV, src_s]
-                    self._act_i[AI_MOBS, dst_s] = old_act_i[AI_MOBS, src_s]
+        self._adm_mon = BatchEBMonitor(n_m, check_period=cfg.adwin_clock)
+        self._state_i[SI_ADM_TICK] = 0
+        self._act_G_2d = np.ascontiguousarray(np.column_stack(g_cols), dtype=np.float64) if (cfg.opt_mode == "adagrad" and n_m > 0) else None
+        self._alloc_act_state(n_m)
+        self._fparams[FP_DLTLOC] = 0.002 / max(1, n_m)
+        if n_m > 0:
+            W_act_T = np.ascontiguousarray(np.column_stack(w_cols), dtype=np.float64)
+            if prev_layout == "R":
+                self._act_W_R_arr, self._act_W_T_arr = np.ascontiguousarray(W_act_T.T), None
             else:
-                self._act_W_T_arr = np.zeros((self.d_raw, 0), dtype=np.float64)
-                self._act_W_R_arr = None
-            self._all_warm = n_m > 0 and bool((self._act_age >= cfg.burn_in).all())
-            self._refresh_act_w_pos_cache()
+                self._act_W_T_arr, self._act_W_R_arr = W_act_T, None
+            self._act_alpha[:] = alpha_l
+            self._act_xi[:] = xi_l
+            if cfg.opt_mode == "adagrad_norm":
+                self._act_f[AF_G, :] = g_cols
+            self._act_Z[:] = z_l
+            self._act_age[:] = age_l
+            self._act_pi_ema[:] = pi_l
+            self._act_adm_ema[:] = adm_l
+            self._act_is_comm[:] = comm_l
+            self._multi_sizes[:] = [len(new_members[c]) for c in new_multi_cids]
+            for dst_s, src_s in adm_copy_pairs:
+                self._act_f[AF_MW1, dst_s] = old_act_f[AF_MW1, src_s]
+                self._act_f[AF_MW2, dst_s] = old_act_f[AF_MW2, src_s]
+                self._act_f[AF_MWV, dst_s] = old_act_f[AF_MWV, src_s]
+                self._act_i[AI_MOBS, dst_s] = old_act_i[AI_MOBS, src_s]
         else:
-            self._act_W_T_arr = None
+            self._act_W_T_arr = np.zeros((self.d_raw, 0), dtype=np.float64)
             self._act_W_R_arr = None
-            self._act_G_2d = None
-            self._all_warm = False
+        self._all_warm = n_m > 0 and bool((self._act_age >= cfg.burn_in).all())
+        self._refresh_act_w_pos_cache()
 
         if cfg.drift_mode == "local_f1":
             self.last_reset_step = new_lr
@@ -1314,7 +1261,7 @@ class CLASP:
         self, singletons: List[int], pi_hat: np.ndarray
     ) -> Tuple[List[List[int]], List[str]]:
         cfg = self.config
-        if (not self._can_ever_gate) or self.bucketing_mode == "none" or cfg.bucket_max < 2 or len(singletons) < 2:
+        if self.bucketing_mode == "none" or cfg.bucket_max < 2 or len(singletons) < 2:
             return [[ell] for ell in sorted(singletons)], ["singleton"] * len(singletons)
         s_sorted = sorted(singletons, key=lambda e: (float(pi_hat[e]), e))
         buckets, cur_B, cur_Pi = [], [s_sorted[0]], float(pi_hat[s_sorted[0]])
@@ -1432,8 +1379,8 @@ class CLASP:
     # Public Prequential API: 2-Call Fused Predict & Learn
     # ------------------------------------------------------------------
     def _run_predict_kernel(
-        self, x: np.ndarray, pi_hat: np.ndarray, check_dq: bool = False
-    ) -> Tuple[int, int, int, bool, bool, int, int, int, int]:
+        self, x: np.ndarray, pi_hat: np.ndarray
+    ) -> Tuple[int, bool, int, int, int, int]:
         is_gated = self.clustering_enabled and self.has_partitioned and self.gating_enabled
         ip = self._iparams
         ip[IP_SSTART] = self._sing_start
@@ -1443,8 +1390,6 @@ class CLASP:
             is_d_now = self._layout == "R"
             ip[IP_FLAGS] = (
                 self._base_flags
-                | (FL_DIAG_QUAD if self.use_diag_quad else 0)
-                | (FL_CHECK_DQ if check_dq else 0)
                 | (FL_GATED if is_gated else 0)
                 | (FL_DENSE if is_d_now else 0)
                 | (FL_MULTI_DORM if self._multi_has_dormant else 0)
@@ -1453,7 +1398,7 @@ class CLASP:
             V_T = self._V_T if not is_d_now else self._empty_2d
             act_W_R = self._act_W_R_arr if (is_d_now and self._act_W_R_arr is not None) else self._empty_2d
             act_W_T = self._act_W_T_arr if ((not is_d_now) and self._act_W_T_arr is not None) else self._empty_2d
-            n_nz_phi, n_nz_psi, dq_cont, n_scored, n_pred, n_adm = step_predict_nb(
+            n_nz_phi, n_scored, n_pred, n_adm = step_predict_nb(
                 x, self._scaler_f, self._feat_f, self._feat_i,
                 V_R, V_T, act_W_R, act_W_T,
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
@@ -1467,9 +1412,8 @@ class CLASP:
             break
 
         is_dense_phi = n_nz_phi >= self._SPARSE_RATIO * self.d_raw
-        is_d_now = self._layout == "R"
         act_sc = self._n_multi if is_gated else 0
-        return n_nz_phi, n_nz_psi, dq_cont, is_dense_phi, is_d_now, act_sc, n_scored, n_pred, n_adm
+        return n_nz_phi, is_dense_phi, act_sc, n_scored, n_pred, n_adm
 
     def predict_detailed(self, x: Sequence[float]) -> PredictionTrace:
         """Read-only prequential prediction returning a reusable PredictionTrace."""
@@ -1487,7 +1431,7 @@ class CLASP:
                 sample_index=next_sample, partition_version=self.partition_version, partition=self._partition_tuple,
                 features=features.copy(), stage1_scores=np.ones(len(self._ordered_cids), dtype=np.float64),
                 combined_scores=g_t, prediction=y_hat, _adm_raw=self._all_ord_tuple,
-                _ct=(True, 0, True, 0, 0, 0, False, False, self._empty_f, 0, adm_l, 0, 0),
+                _ct=(True, 0, True, 0, False, self._empty_f, 0, adm_l, 0, 0),
             )
 
         if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.ndim == 1 and x.size == self.d_raw:
@@ -1501,8 +1445,8 @@ class CLASP:
         else:
             pi_hat = self._empty_f
 
-        n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, n_adm = self._run_predict_kernel(
-            features, pi_hat, check_dq=(not self._dq_decided)
+        n_nz_phi, is_d_phi, act_sc, adm_lbls, n_pred, n_adm = self._run_predict_kernel(
+            features, pi_hat
         )
         self._trace_seq += 1
         ungated = (not self.clustering_enabled) or (not self.has_partitioned) or (not self.gating_enabled)
@@ -1517,8 +1461,8 @@ class CLASP:
             next_sample, self.partition_version, self._partition_tuple,
             features, s1_out, self._g_buf.copy(), self._yh_buf.copy(), adm_raw,
             (
-                False, self._trace_seq, ungated, n_nz_phi, n_nz_psi, dq_cont,
-                is_d_phi, is_d_psi, pi_hat, act_sc, adm_lbls, n_pred,
+                False, self._trace_seq, ungated, n_nz_phi, is_d_phi,
+                pi_hat, act_sc, adm_lbls, n_pred,
                 self._sing_start + self._n_active_sing,
             ),
         )
@@ -1557,7 +1501,6 @@ class CLASP:
     def _build_phase2_flags(self, ungated: bool, do_cal: bool, do_ema_mon: bool, do_scaler: bool, do_cooc: bool, fast_upd: bool) -> int:
         fl = (
             self._base_flags
-            | (FL_DIAG_QUAD if self.use_diag_quad else 0)
             | (FL_DENSE if self._layout == "R" else 0)
             | (0 if ungated else FL_GATED)
             | (FL_DO_CAL if do_cal else 0)
@@ -1604,8 +1547,8 @@ class CLASP:
         if not self._initialized:
             self._ensure_initialized(features.size)
             pi_hat = self.cooc.marginals()[2] if self._loss_id == 1 else self._empty_f
-            n_nz_phi, n_nz_psi, dq_cont, is_d_phi, is_d_psi, act_sc, adm_lbls, n_pred, _ = self._run_predict_kernel(
-                features, pi_hat, check_dq=(not self._dq_decided)
+            n_nz_phi, is_d_phi, act_sc, adm_lbls, n_pred, _ = self._run_predict_kernel(
+                features, pi_hat
             )
             ungated = True
             sing_end_pred = self._sing_start + self._n_active_sing
@@ -1616,8 +1559,8 @@ class CLASP:
                 self._pred_buf[:n_pred] = pl0
         else:
             (
-                _, _, ungated, n_nz_phi, n_nz_psi, dq_cont,
-                is_d_phi, is_d_psi, pi_hat, act_sc, adm_lbls, n_pred,
+                _, _, ungated, n_nz_phi, is_d_phi,
+                pi_hat, act_sc, adm_lbls, n_pred,
                 sing_end_pred,
             ) = tr_c
 
@@ -1633,7 +1576,6 @@ class CLASP:
         is_d_now = self._layout == "R"
         fl = (
             self._base_flags
-            | (FL_DIAG_QUAD if self.use_diag_quad else 0)
             | (FL_DENSE if is_d_now else 0)
             | (0 if ungated else FL_GATED)
             | (FL_DO_CAL if (self.cal is not None and fast_upd) else 0)
@@ -1643,7 +1585,7 @@ class CLASP:
             | FL_DO_COOC
             | (FL_FAST_UPD if fast_upd else 0)
         )
-        if self.has_partitioned and self._can_ever_gate and self.clustering_enabled and (not self.Q_rep) and self.adaptive:
+        if self.has_partitioned and self.clustering_enabled and (not self.Q_rep) and self.adaptive:
             fl |= FL_DO_STRUCT
             if self.gating_enabled and self._multi_cids:
                 fl |= FL_DO_MISS_MON
@@ -1661,7 +1603,7 @@ class CLASP:
             self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
             self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
             H_pos, H_neg, self.cooc.D_mat,
-            self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi, n_nz_psi,
+            self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi,
         )
         if c_t < 0:
             y_t = positive_label_mask(y, self.L)
@@ -1671,7 +1613,7 @@ class CLASP:
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                 self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
                 H_pos, H_neg, self.cooc.D_mat,
-                self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi, n_nz_psi,
+                self._fparams, ip, self._state_f, si, self._ring_f, self._ring_i, self._ring_cap_fi, n_nz_phi,
             )
 
         pos_labels = self._pos_buf[:c_t]
@@ -1720,7 +1662,7 @@ class CLASP:
         else:
             n_alarm_struct, n_bad_adm = self._learn_slow_path(
                 features, y_t, pos_labels, c_t, missed_cnt, q_t, n_alarm_drift,
-                ungated, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat,
+                ungated, n_nz_phi, is_d_phi, pi_hat,
                 sing_end_pred, t_idx, sample_index, record_metrics,
             )
 
@@ -1745,15 +1687,6 @@ class CLASP:
             if self.clustering_enabled and (not self._init_attempted) and self.n_multi_obs == cfg.n_init:
                 self._next_adapt_t = t_idx
 
-        # Causal online continuous-feature detection for auto diag_quad
-        if not self._dq_decided:
-            self._dq_nz_count += n_nz_phi
-            self._dq_cont_count += dq_cont
-            if sample_index >= cfg.diag_quad_detect_steps:
-                self._dq_decided = True
-                if (self._dq_cont_count / max(1, self._dq_nz_count)) > cfg.diag_quad_cont_threshold:
-                    self._enable_diag_quad_online()
-
         # Periodic calibration & gating guard check
         cal_per = self.cal.cal_period if self.cal is not None else cfg.cal_period
         if sample_index % cal_per == 0:
@@ -1763,7 +1696,7 @@ class CLASP:
                 self.cal.calibrate_fast(self.label_to_ord, len(self._ordered_cids))
             self._update_gating_guard(self.cooc.marginals()[2], periodic_live_check=True)
 
-        if self._can_ever_gate and self.has_partitioned and self._multi_cids and (sample_index & 63) == 0:
+        if self.has_partitioned and self._multi_cids and (sample_index & 63) == 0:
             self._refresh_act_w_pos_cache()
             if self.gating_enabled:
                 if self._all_warm:
@@ -1788,7 +1721,7 @@ class CLASP:
     def _learn_slow_path(
         self, features: np.ndarray, y_t: np.ndarray, pos_labels: np.ndarray, c_t: int,
         missed_cnt: int, q_t: float, n_alarm_drift: int, ungated: bool,
-        n_nz_phi: int, n_nz_psi: int, is_d_phi: bool, is_d_psi: bool, pi_hat: np.ndarray,
+        n_nz_phi: int, is_d_phi: bool, pi_hat: np.ndarray,
         sing_end_pred: int, t_idx: int, sample_index: int, record_metrics: bool,
     ) -> Tuple[int, int]:
         """Handles rare (~0.2%) steps: drift alarms, replay, dormant awakening, or AdaGrad."""
@@ -1875,8 +1808,8 @@ class CLASP:
             self._run_budgeted_replay(Q_active, pi_hat, sample_index)
 
         if did_replay and (not self.global_replay_active) and len(Q_active) < len(self._ordered_cids):
-            n_nz_phi, n_nz_psi, _, is_d_phi, is_d_psi, _, _, _, _ = self._run_predict_kernel(
-                features, pi_hat, check_dq=False
+            n_nz_phi, is_d_phi, _, _, _, _ = self._run_predict_kernel(
+                features, pi_hat
             )
 
         # Awaken any newly positive dormant labels (at most L times total)
@@ -1938,7 +1871,7 @@ class CLASP:
                 self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                 self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
                 H_pos, H_neg, self.cooc.D_mat,
-                self._fparams, ip, self._state_f, si, n_nz_phi, n_nz_psi, c_t, q_t,
+                self._fparams, ip, self._state_f, si, n_nz_phi, c_t, q_t,
             )
             self._live_activators_trained += act_u
             self._live_labels_trained += lbl_u
@@ -1961,16 +1894,16 @@ class CLASP:
                 if ungated:
                     act_idx = self._arange_L if self._n_dormant == 0 else (~self.dormant_mask).nonzero()[0]
                     if act_idx.size > 0:
-                        self._update_missed_or_new_numpy(act_idx, y_t, n_nz_psi, is_d_psi, pi_hat)
+                        self._update_missed_or_new_numpy(act_idx, y_t, n_nz_phi, is_d_phi, pi_hat)
                         self._live_labels_trained += int(act_idx.size)
                     if do_cal and self.cal is not None:
                         self.cal.add_all(self._g_buf, y_t, pos_labels)
                 else:
-                    self._update_gated_adagrad_fallback(y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, do_cal, record_metrics, missed_cnt)
+                    self._update_gated_adagrad_fallback(y_t, pos_labels, n_nz_phi, is_d_phi, pi_hat, do_cal, record_metrics, missed_cnt)
             elif not self.global_replay_active:
                 live_cids = set(self._ordered_cids) - Q_active
                 if live_cids:
-                    self._update_partial_live(live_cids, ungated, y_t, pos_labels, n_nz_phi, n_nz_psi, is_d_phi, is_d_psi, pi_hat, record_metrics, missed_cnt)
+                    self._update_partial_live(live_cids, ungated, y_t, pos_labels, n_nz_phi, is_d_phi, pi_hat, record_metrics, missed_cnt)
 
             if do_scaler:
                 scaler_update_nb(features, self._feat_i, n_nz_phi, self._scaler_f, self._state_f)
@@ -2004,7 +1937,7 @@ class CLASP:
                     if self.Q_rep[cid]:
                         self.Q_rep[cid].popleft()
                 xr, yr = self._unpack_replay_into_bufs(item)
-                n_nz_phi, n_nz_psi, _, _, is_d_psi, act_sc_r, lbl_sc_r, _, _ = self._run_predict_kernel(xr, pi_hat)
+                n_nz_phi, is_d_phi, act_sc_r, lbl_sc_r, _, _ = self._run_predict_kernel(xr, pi_hat)
                 self._replayed_samples += 1
                 self._replayed_activators_scored += act_sc_r
                 self._replayed_labels_scored += lbl_sc_r
@@ -2017,7 +1950,6 @@ class CLASP:
                     ip[IP_SEND] = self._sing_start + self._n_active_sing
                     ip[IP_FLAGS] = (
                         self._base_flags
-                        | (FL_DIAG_QUAD if self.use_diag_quad else 0)
                         | (FL_DENSE if self._layout == "R" else 0)
                         | (0 if ungated else FL_GATED)
                         | (FL_DO_CAL if do_cal else 0)
@@ -2039,13 +1971,13 @@ class CLASP:
                         self._lbl_f, self._lbl_i, self._lbl_b, self._act_f, self._act_i, self._act_b,
                         self._adw_b, self._drift_f, self._drift_i, self._cl_offsets, pi_hat,
                         H_p, H_n, self.cooc.D_mat,
-                        self._fparams, ip, self._state_f, si, n_nz_phi, n_nz_psi, c_r, 1.0,
+                        self._fparams, ip, self._state_f, si, n_nz_phi, c_r, 1.0,
                     )
                     self._replayed_activator_updates += au
                     self._replayed_label_updates += lu
                 else:
                     act_idx = self._arange_L if self._n_dormant == 0 else (~self.dormant_mask).nonzero()[0]
-                    self._update_missed_or_new_numpy(act_idx, yr, n_nz_psi, is_d_psi, pi_hat)
+                    self._update_missed_or_new_numpy(act_idx, yr, n_nz_phi, is_d_phi, pi_hat)
                     self._replayed_label_updates += int(act_idx.size)
                     scaler_update_nb(xr, self._feat_i, n_nz_phi, self._scaler_f, self._state_f)
             if not self.Q_rep[any_cid]:
@@ -2075,7 +2007,7 @@ class CLASP:
                 act_W_R = self._act_W_R_arr if (is_d_now and self._act_W_R_arr is not None) else self._empty_2d
                 act_W_T = self._act_W_T_arr if ((not is_d_now) and self._act_W_T_arr is not None) else self._empty_2d
                 ip = self._iparams
-                ip[IP_FLAGS] = self._base_flags | (FL_DIAG_QUAD if self.use_diag_quad else 0) | (FL_DENSE if is_d_now else 0) | (FL_DO_CAL if do_cal else 0)
+                ip[IP_FLAGS] = self._base_flags | (FL_DENSE if is_d_now else 0) | (FL_DO_CAL if do_cal else 0)
                 self._state_i[SI_NDORM] = self._n_dormant
 
                 for _ in range(n_pop):
@@ -2093,9 +2025,9 @@ class CLASP:
                         self._replayed_labels_scored += l_sc
                         self._replayed_label_updates += l_sc
                     else:
-                        _, n_nz_psi, _ = transform_and_psi_nb(xr, self._scaler_f, self._feat_f, self._feat_i, self.config.scaler_clip, self.use_diag_quad, False)
+                        n_nz_phi = transform_phi_nb(xr, self._scaler_f, self._feat_f, self._feat_i, self.config.scaler_clip)
                         m_arr = self.cluster_arr[cid]
-                        self._update_missed_or_new_numpy(m_arr, yr, n_nz_psi, n_nz_psi >= self._SPARSE_RATIO * self.d_psi, pi_hat)
+                        self._update_missed_or_new_numpy(m_arr, yr, n_nz_phi, n_nz_phi >= self._SPARSE_RATIO * self.d_raw, pi_hat)
                         self._replayed_labels_scored += int(m_arr.size)
                         self._replayed_label_updates += int(m_arr.size)
                 if not q:
@@ -2110,8 +2042,8 @@ class CLASP:
             self.cal.calibrate_fast(self.label_to_ord, len(self._ordered_cids), sub_arr)
 
     def _update_gated_adagrad_fallback(
-        self, y_t: np.ndarray, pos_labels: np.ndarray, n_nz_phi: int, n_nz_psi: int,
-        is_d_phi: bool, is_d_psi: bool, pi_hat: np.ndarray, do_cal: bool, record_metrics: bool, missed_cnt: int
+        self, y_t: np.ndarray, pos_labels: np.ndarray, n_nz_phi: int,
+        is_d_phi: bool, pi_hat: np.ndarray, do_cal: bool, record_metrics: bool, missed_cnt: int
     ) -> int:
         n_m = len(self._multi_cids)
         pos_slots = {int(s) for s in self.label_to_slot[pos_labels].tolist() if s >= 0} if pos_labels.size > 0 else set()
@@ -2132,7 +2064,7 @@ class CLASP:
             el_parts.append(self._perm[self._sing_start : self._sing_start + self._n_active_sing])
         el_arr = np.concatenate(el_parts) if el_parts else self._empty_i
         if el_arr.size > 0:
-            self._update_missed_or_new_numpy(el_arr, y_t, n_nz_psi, is_d_psi, pi_hat)
+            self._update_missed_or_new_numpy(el_arr, y_t, n_nz_phi, is_d_phi, pi_hat)
             self._live_labels_trained += int(el_arr.size)
             if do_cal and self.cal is not None:
                 self.cal.add_subset(el_arr, self._g_buf[el_arr], y_t)
@@ -2140,7 +2072,7 @@ class CLASP:
             mp = [self.cluster_arr[self._multi_cids[s]] for s in pos_slots if self._adm_buf[s] == 0]
             if mp:
                 idx_m = np.concatenate(mp)
-                self._update_missed_or_new_numpy(idx_m, y_t, n_nz_psi, is_d_psi, pi_hat)
+                self._update_missed_or_new_numpy(idx_m, y_t, n_nz_phi, is_d_phi, pi_hat)
                 self._live_labels_trained += int(idx_m.size)
         if record_metrics:
             n_hit = sum(1 for s in pos_slots if self._adm_buf[s] == 1)
@@ -2152,7 +2084,7 @@ class CLASP:
 
     def _update_partial_live(
         self, live_cids: Set[int], ungated: bool, y_t: np.ndarray, pos_labels: np.ndarray,
-        n_nz_phi: int, n_nz_psi: int, is_d_phi: bool, is_d_psi: bool, pi_hat: np.ndarray, record_metrics: bool, missed_cnt: int
+        n_nz_phi: int, is_d_phi: bool, pi_hat: np.ndarray, record_metrics: bool, missed_cnt: int
     ) -> int:
         pos_slots = {int(s) for s in self.label_to_slot[pos_labels].tolist() if s >= 0} if pos_labels.size > 0 else set()
         if not ungated:
@@ -2174,7 +2106,7 @@ class CLASP:
                     lbl_parts.append(arr)
         if lbl_parts:
             idx = np.concatenate(lbl_parts)
-            self._update_missed_or_new_numpy(idx, y_t, n_nz_psi, is_d_psi, pi_hat)
+            self._update_missed_or_new_numpy(idx, y_t, n_nz_phi, is_d_phi, pi_hat)
             self._live_labels_trained += int(idx.size)
             if self.cal is not None:
                 self.cal.Z = float(self._state_f[SF_CAL_Z])
@@ -2386,7 +2318,7 @@ class CLASP:
             "adwin_drifts": int(self._drift_events),
             "v2": {
                 "opt_mode": self.config.opt_mode, "cal_mode": self.config.cal_mode, "drift_mode": self.config.drift_mode,
-                "use_mech_a1": bool(self.use_mech_a1), "use_diag_quad": bool(self.use_diag_quad),
+                "use_mech_a1": bool(self.use_mech_a1),
                 "gating_enabled_final": bool(self.gating_enabled),
                 "has_partitioned": bool(self.has_partitioned), "t_init": self._t_init,
                 "pct_stream_partitioned": self._partitioned_steps / n_live,

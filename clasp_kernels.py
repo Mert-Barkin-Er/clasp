@@ -1,7 +1,7 @@
 """Fused Numba-compiled hot-path kernels shared fairly by CLASP v2 and BR.
 
 Uses packed 2D state blocks so each prequential step executes in 2 Numba calls:
-  1. ``step_predict_nb``: finiteness + RMS scaling + diag_quad + ungated/gated predict
+  1. ``step_predict_nb``: finiteness + RMS scaling + ungated/gated predict
   2. ``step_learn_nb``: y validation + local-F1 + in-kernel ADWIN + weight update +
      scaler + co-occurrence + structural/admission monitors
 Plus local drift replay (``single_cluster_replay_nb``), histogram calibration
@@ -74,17 +74,15 @@ FL_DO_CAL = 8
 FL_MULTI_DORM = 16
 FL_ADM_ONLY_S1 = 32
 FL_DO_EMA_MON = 64
-FL_DIAG_QUAD = 128
-FL_CHECK_DQ = 256
-FL_GATED = 512
-FL_DENSE = 1024
-FL_DO_SCALER = 2048
-FL_DO_COOC = 4096
-FL_DENSE_PAIRS = 8192
-FL_TRACK_PAIRS = 16384
-FL_DO_STRUCT = 32768
-FL_DO_MISS_MON = 65536
-FL_FAST_UPD = 131072
+FL_GATED = 128
+FL_DENSE = 256
+FL_DO_SCALER = 512
+FL_DO_COOC = 1024
+FL_DENSE_PAIRS = 2048
+FL_TRACK_PAIRS = 4096
+FL_DO_STRUCT = 8192
+FL_DO_MISS_MON = 16384
+FL_FAST_UPD = 32768
 
 
 # ---------------------------------------------------------------------------
@@ -295,51 +293,26 @@ def _adwin_push_and_check(
 # 1. Transform (fastmath=False for strict isnan/isinf checks)
 # ---------------------------------------------------------------------------
 @njit(cache=True)
-def transform_and_psi_nb(
+def transform_phi_nb(
     x: np.ndarray, scaler_f: np.ndarray, feat_f: np.ndarray, feat_i: np.ndarray,
-    clip: float, use_dq: bool, check_dq: bool,
-) -> tuple[int, int, int]:
+    clip: float,
+) -> int:
     d = x.shape[0]
     n_nz = 0
-    dq_cont = 0
     for f in range(d):
         xf = x[f]
         if math.isnan(xf) or math.isinf(xf):
-            return -1, 0, 0
+            return -1
         if xf != 0.0:
             v = xf * scaler_f[0, f]
             v = clip if v > clip else (-clip if v < -clip else v)
             feat_f[0, f] = v
-            feat_i[0, n_nz] = f
-            feat_f[2, n_nz] = v
+            feat_i[n_nz] = f
+            feat_f[1, n_nz] = v
             n_nz += 1
-            if check_dq and abs(xf) > 1e-9 and abs(xf - 1.0) > 1e-9:
-                dq_cont += 1
         else:
             feat_f[0, f] = 0.0
-    if not use_dq:
-        return n_nz, n_nz, dq_cont
-    if n_nz == d:
-        for f in range(d):
-            v = feat_f[0, f]
-            q = v * v - 1.0
-            feat_f[1, f] = v
-            feat_f[1, d + f] = 5.0 if q > 5.0 else (-5.0 if q < -5.0 else q)
-        return n_nz, 2 * d, dq_cont
-    for f in range(2 * d):
-        feat_f[1, f] = 0.0
-    for i in range(n_nz):
-        f = feat_i[0, i]
-        v = feat_f[2, i]
-        q = v * v - 1.0
-        q = 5.0 if q > 5.0 else (-5.0 if q < -5.0 else q)
-        feat_f[1, f] = v
-        feat_f[1, d + f] = q
-        feat_i[1, i] = f
-        feat_f[3, i] = v
-        feat_i[1, n_nz + i] = d + f
-        feat_f[3, n_nz + i] = q
-    return n_nz, 2 * n_nz, dq_cont
+    return n_nz
 
 
 @njit(cache=True, fastmath=True)
@@ -370,7 +343,7 @@ def scaler_update_nb(x: np.ndarray, feat_i: np.ndarray, n_nz: int, scaler_f: np.
             scaler_f[0, f] = 1.0 / (rms if rms > floor else floor)
     else:
         for i in range(n_nz):
-            f = feat_i[0, i]
+            f = feat_i[i]
             xf = x[f]
             cn = scaler_f[1, f] + z
             vn = scaler_f[2, f] + z * (xf * xf)
@@ -386,21 +359,18 @@ def scaler_update_nb(x: np.ndarray, feat_i: np.ndarray, n_nz: int, scaler_f: np.
 @njit(cache=True, fastmath=True)
 def _predict_ungated_inner(
     V_R: np.ndarray, V_T: np.ndarray, feat_f: np.ndarray, feat_i: np.ndarray,
-    n_nz_psi: int, is_dense: bool, use_dq: bool, n_dormant: int, loss_mode: int,
+    n_nz_phi: int, is_dense: bool, n_dormant: int, loss_mode: int,
     lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray, pi_hat: np.ndarray,
 ) -> tuple[int, int]:
     L = lbl_f.shape[1]
-    r_psi = 1 if use_dq else 0
-    r_nz = 3 if use_dq else 2
-    r_idx = 1 if use_dq else 0
     n_scored = 0
     n_pred = 0
     if not is_dense:
         for p in range(L):
             lbl_f[LF_DOTS, p] = 0.0
-        for i in range(n_nz_psi):
-            f = feat_i[r_idx, i]
-            v = feat_f[r_nz, i]
+        for i in range(n_nz_phi):
+            f = feat_i[i]
+            v = feat_f[1, i]
             for p in range(L):
                 lbl_f[LF_DOTS, p] += v * V_T[f, p]
     d = V_R.shape[1] if is_dense else 0
@@ -412,9 +382,9 @@ def _predict_ungated_inner(
             continue
         if is_dense:
             dot = 0.0
-            if n_nz_psi > 0:
+            if n_nz_phi > 0:
                 for f in range(d):
-                    dot += V_R[p, f] * feat_f[r_psi, f]
+                    dot += V_R[p, f] * feat_f[0, f]
         else:
             dot = lbl_f[LF_DOTS, p]
         z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
@@ -435,7 +405,7 @@ def _predict_ungated_inner(
 @njit(cache=True, fastmath=True)
 def _predict_gated_inner(
     V_R: np.ndarray, V_T: np.ndarray, act_W_R: np.ndarray, act_W_T: np.ndarray,
-    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int, n_nz_psi: int,
+    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int,
     lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray,
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
@@ -443,7 +413,6 @@ def _predict_gated_inner(
 ) -> tuple[int, int, int]:
     fl = int(iparams[IP_FLAGS])
     is_dense = (fl & FL_DENSE) != 0
-    use_dq = (fl & FL_DIAG_QUAD) != 0
     act_pos_w = (fl & FL_ACT_POSW) != 0
     use_a1 = (fl & FL_MECH_A1) != 0
     coupled = (fl & FL_COUPLED) != 0
@@ -457,9 +426,6 @@ def _predict_gated_inner(
     L = lbl_f.shape[1]
     n_m = act_f.shape[1]
     n_adm = 0
-    r_psi = 1 if use_dq else 0
-    r_nz = 3 if use_dq else 2
-    r_idx = 1 if use_dq else 0
 
     if n_m > 0:
         if n_nz_phi == 0:
@@ -476,8 +442,8 @@ def _predict_gated_inner(
             for s in range(n_m):
                 lbl_f[LF_DOTS, s] = 0.0
             for i in range(n_nz_phi):
-                f = feat_i[0, i]
-                v = feat_f[2, i]
+                f = feat_i[i]
+                v = feat_f[1, i]
                 for s in range(n_m):
                     lbl_f[LF_DOTS, s] += v * act_W_T[f, s]
 
@@ -528,9 +494,9 @@ def _predict_gated_inner(
         if (not sing_merged) and sing_end > sing_start:
             for p in range(sing_start, sing_end):
                 lbl_f[LF_DOTS, p] = 0.0
-        for i in range(n_nz_psi):
-            f = feat_i[r_idx, i]
-            v = feat_f[r_nz, i]
+        for i in range(n_nz_phi):
+            f = feat_i[i]
+            v = feat_f[1, i]
             for sp in range(n_sp):
                 p0 = act_i[AI_SP0, sp]
                 p1 = act_i[AI_SP1, sp]
@@ -542,7 +508,7 @@ def _predict_gated_inner(
 
     n_scored = 0
     n_pred = 0
-    d_psi = V_R.shape[1] if is_dense else V_T.shape[0]
+    d_raw = V_R.shape[1] if is_dense else V_T.shape[0]
 
     for ai in range(n_adm):
         s = act_i[AI_ADMS, ai]
@@ -558,9 +524,9 @@ def _predict_gated_inner(
                 continue
             if is_dense:
                 dot = 0.0
-                if n_nz_psi > 0:
-                    for f in range(d_psi):
-                        dot += V_R[p, f] * feat_f[r_psi, f]
+                if n_nz_phi > 0:
+                    for f in range(d_raw):
+                        dot += V_R[p, f] * feat_f[0, f]
             else:
                 dot = lbl_f[LF_DOTS, p]
             z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
@@ -582,9 +548,9 @@ def _predict_gated_inner(
         ell = lbl_i[LI_PERM, p]
         if is_dense:
             dot = 0.0
-            if n_nz_psi > 0:
-                for f in range(d_psi):
-                    dot += V_R[p, f] * feat_f[r_psi, f]
+            if n_nz_phi > 0:
+                for f in range(d_raw):
+                    dot += V_R[p, f] * feat_f[0, f]
         else:
             dot = lbl_f[LF_DOTS, p]
         z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
@@ -609,19 +575,17 @@ def step_predict_nb(
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
-) -> tuple[int, int, int, int, int, int]:
+) -> tuple[int, int, int, int]:
     fl = int(iparams[IP_FLAGS])
-    use_dq = (fl & FL_DIAG_QUAD) != 0
-    check_dq = (fl & FL_CHECK_DQ) != 0
-    n_nz_phi, n_nz_psi, dq_cont = transform_and_psi_nb(
-        x, scaler_f, feat_f, feat_i, state_f[SF_SCAL_CL], use_dq, check_dq,
+    n_nz_phi = transform_phi_nb(
+        x, scaler_f, feat_f, feat_i, state_f[SF_SCAL_CL],
     )
     if n_nz_phi < 0:
-        return -1, 0, 0, 0, 0, 0
+        return -1, 0, 0, 0
 
-    d_psi = 2 * x.shape[0] if use_dq else x.shape[0]
+    d_raw = x.shape[0]
     is_dense = (fl & FL_DENSE) != 0
-    dens = (float(n_nz_psi) / float(d_psi)) if d_psi > 0 else 0.0
+    dens = (float(n_nz_phi) / float(d_raw)) if d_raw > 0 else 0.0
     prev_ema = state_f[SF_DENS_EMA]
     if prev_ema < 0.0:
         ema = dens
@@ -636,24 +600,24 @@ def step_predict_nb(
             want_dense = ema >= 0.40
     state_f[SF_DENS_EMA] = ema
     if want_dense != is_dense:
-        return n_nz_phi, n_nz_psi, dq_cont, -2, 0, 0
+        return n_nz_phi, -2, 0, 0
 
     if (fl & FL_GATED) != 0:
         n_sc, n_pr, n_adm = _predict_gated_inner(
-            V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi, n_nz_psi,
+            V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi,
             lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, cl_offsets, stage1_out, pi_hat, fparams, iparams,
         )
-        return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, n_adm
+        return n_nz_phi, n_sc, n_pr, n_adm
 
     n_sc, n_pr = _predict_ungated_inner(
-        V_R, V_T, feat_f, feat_i, n_nz_psi, is_dense, use_dq,
+        V_R, V_T, feat_f, feat_i, n_nz_phi, is_dense,
         int(state_i[SI_NDORM]), int(iparams[IP_LOSS]), lbl_f, lbl_i, lbl_b, pi_hat,
     )
     for k in range(stage1_out.shape[0]):
         stage1_out[k] = 1.0
     for s in range(act_b.shape[1]):
         act_b[AB_ADM, s] = 1
-    return n_nz_phi, n_nz_psi, dq_cont, n_sc, n_pr, 0
+    return n_nz_phi, n_sc, n_pr, 0
 
 
 # ---------------------------------------------------------------------------
@@ -669,11 +633,10 @@ def _phase2_update_inner(
     cl_offsets: np.ndarray, pi_hat: np.ndarray,
     H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
-    n_nz_phi: int, n_nz_psi: int, c_t: int, q_t: float,
+    n_nz_phi: int, c_t: int, q_t: float,
 ) -> tuple[int, int, int, int, int, int, int, int, int]:
     fl = int(iparams[IP_FLAGS])
     is_dense = (fl & FL_DENSE) != 0
-    use_dq = (fl & FL_DIAG_QUAD) != 0
     is_gated = (fl & FL_GATED) != 0
     do_cal = (fl & FL_DO_CAL) != 0
     use_a1 = (fl & FL_MECH_A1) != 0
@@ -704,9 +667,6 @@ def _phase2_update_inner(
     L = lbl_f.shape[1]
     inv_beta = 1.0 / beta_opt
     decay_l = 1.0 - lr_lbl * l2
-    r_psi = 1 if use_dq else 0
-    r_nz = 3 if use_dq else 2
-    r_idx = 1 if use_dq else 0
 
     cal_Z = state_f[SF_CAL_Z]
     if do_cal:
@@ -722,17 +682,17 @@ def _phase2_update_inner(
                 cal_Z = 1.0
             state_f[SF_CAL_Z] = cal_Z
 
-    psi_sq = 0.0
-    d_psi = V_R.shape[1] if is_dense else V_T.shape[0]
+    phi_sq = 0.0
+    d_raw = x.shape[0]
     if is_dense:
-        for f in range(d_psi):
-            v = feat_f[r_psi, f]
-            psi_sq += v * v
+        for f in range(d_raw):
+            v = feat_f[0, f]
+            phi_sq += v * v
     else:
-        for i in range(n_nz_psi):
-            v = feat_f[r_nz, i]
-            psi_sq += v * v
-    mean_psi_sq = psi_sq / (n_nz_psi if n_nz_psi > 0 else 1)
+        for i in range(n_nz_phi):
+            v = feat_f[1, i]
+            phi_sq += v * v
+    mean_phi_sq = phi_sq / (n_nz_phi if n_nz_phi > 0 else 1)
 
     act_updates = lbl_updates = n_pos_m = n_hit = n_adm = act_miss_lbl = 0
     all_warm = 1
@@ -760,11 +720,11 @@ def _phase2_update_inner(
             if n_aw > 0 and lbl_b[LB_AWAK, ell] != 0:
                 dot = 0.0
                 if is_dense:
-                    for f in range(d_psi):
-                        dot += V_R[p, f] * feat_f[r_psi, f]
+                    for f in range(d_raw):
+                        dot += V_R[p, f] * feat_f[0, f]
                 else:
-                    for i in range(n_nz_psi):
-                        dot += feat_f[r_nz, i] * V_T[feat_i[r_idx, i], p]
+                    for i in range(n_nz_phi):
+                        dot += feat_f[1, i] * V_T[feat_i[i], p]
                 pr = _sig(lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell])
                 if do_cal and yv == 1:
                     H_pos[ell, 0] += cal_Z
@@ -775,50 +735,39 @@ def _phase2_update_inner(
             g = _loss_grad(pr, yv, loss_mode, w_pos)
             lbl_f[LF_B, ell] -= lr_lbl * g
             lbl_updates += 1
-            if n_nz_psi > 0:
-                al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_psi_sq, opt_id)
+            if n_nz_phi > 0:
+                al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_phi_sq, opt_id)
                 if is_dense:
                     if al < 1e-4:
-                        for f in range(d_psi):
-                            V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[r_psi, f]
+                        for f in range(d_raw):
+                            V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[0, f]
                         lbl_f[LF_ALPHA, ell] = 1.0
                     else:
                         lbl_f[LF_ALPHA, ell] = al
-                        for f in range(d_psi):
-                            V_R[p, f] -= st * feat_f[r_psi, f]
+                        for f in range(d_raw):
+                            V_R[p, f] -= st * feat_f[0, f]
                 else:
                     lbl_f[LF_ALPHA, ell] = al
                     lbl_f[LF_STEP, p] = st
             elif not is_dense:
                 lbl_f[LF_STEP, p] = 0.0
 
-        if (not is_dense) and n_nz_psi > 0:
-            for i in range(n_nz_psi):
-                f = feat_i[r_idx, i]
-                v = feat_f[r_nz, i]
+        if (not is_dense) and n_nz_phi > 0:
+            for i in range(n_nz_phi):
+                f = feat_i[i]
+                v = feat_f[1, i]
                 for p in range(L):
                     V_T[f, p] -= v * lbl_f[LF_STEP, p]
             for p in range(L):
                 ell = lbl_i[LI_PERM, p]
                 al = lbl_f[LF_ALPHA, ell]
                 if al < 1e-4:
-                    for f in range(d_psi):
+                    for f in range(d_raw):
                         V_T[f, p] *= al
                     lbl_f[LF_ALPHA, ell] = 1.0
     else:
         n_m = act_f.shape[1]
         decay_a = 1.0 - lr_act * l2
-        d_raw = x.shape[0]
-        phi_sq = 0.0
-        if is_dense:
-            for f in range(d_raw):
-                v = feat_f[0, f]
-                phi_sq += v * v
-        else:
-            for i in range(n_nz_phi):
-                v = feat_f[2, i]
-                phi_sq += v * v
-        mean_phi_sq = phi_sq / (n_nz_phi if n_nz_phi > 0 else 1)
 
         n_upd_cl = 0
         for s in range(n_m):
@@ -916,17 +865,17 @@ def _phase2_update_inner(
                     lbl_f[LF_ASH, ell] = 0.0 if ash < 0.0 else (1.5 if ash > 1.5 else ash)
                 lbl_f[LF_B, ell] -= lr_lbl * g
                 lbl_updates += 1
-                if n_nz_psi > 0:
-                    al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_psi_sq, opt_id)
+                if n_nz_phi > 0:
+                    al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_phi_sq, opt_id)
                     if is_dense:
                         if al < 1e-4:
-                            for f in range(d_psi):
-                                V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[r_psi, f]
+                            for f in range(d_raw):
+                                V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[0, f]
                             lbl_f[LF_ALPHA, ell] = 1.0
                         else:
                             lbl_f[LF_ALPHA, ell] = al
-                            for f in range(d_psi):
-                                V_R[p, f] -= st * feat_f[r_psi, f]
+                            for f in range(d_raw):
+                                V_R[p, f] -= st * feat_f[0, f]
                     else:
                         lbl_f[LF_ALPHA, ell] = al
                         lbl_f[LF_STEP, p] = st
@@ -935,12 +884,12 @@ def _phase2_update_inner(
 
         # Batched missed-positive-only recovery (prevents dead labels without wasted negative FLOPs!)
         if n_miss_p > 0:
-            if (not is_dense) and n_nz_psi > 0:
+            if (not is_dense) and n_nz_phi > 0:
                 for mi in range(n_miss_p):
                     lbl_f[LF_DOTS, drift_i[DI_TCH, mi]] = 0.0
-                for i in range(n_nz_psi):
-                    f = feat_i[r_idx, i]
-                    v = feat_f[r_nz, i]
+                for i in range(n_nz_phi):
+                    f = feat_i[i]
+                    v = feat_f[1, i]
                     for mi in range(n_miss_p):
                         p = drift_i[DI_TCH, mi]
                         lbl_f[LF_DOTS, p] += v * V_T[f, p]
@@ -949,26 +898,26 @@ def _phase2_update_inner(
                 ell = lbl_i[LI_PERM, p]
                 if is_dense:
                     dot = 0.0
-                    if n_nz_psi > 0:
-                        for f in range(d_psi):
-                            dot += V_R[p, f] * feat_f[r_psi, f]
+                    if n_nz_phi > 0:
+                        for f in range(d_raw):
+                            dot += V_R[p, f] * feat_f[0, f]
                 else:
-                    dot = lbl_f[LF_DOTS, p] if n_nz_psi > 0 else 0.0
+                    dot = lbl_f[LF_DOTS, p] if n_nz_phi > 0 else 0.0
                 w_pos = _cb_wpos(pi_hat[ell]) if loss_mode == 1 else 1.0
                 g = _loss_grad(_sig(lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]), 1, loss_mode, w_pos)
                 lbl_f[LF_B, ell] -= lr_lbl * g
                 lbl_updates += 1
-                if n_nz_psi > 0:
-                    al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_psi_sq, opt_id)
+                if n_nz_phi > 0:
+                    al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_phi_sq, opt_id)
                     if is_dense:
                         if al < 1e-4:
-                            for f in range(d_psi):
-                                V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[r_psi, f]
+                            for f in range(d_raw):
+                                V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[0, f]
                             lbl_f[LF_ALPHA, ell] = 1.0
                         else:
                             lbl_f[LF_ALPHA, ell] = al
-                            for f in range(d_psi):
-                                V_R[p, f] -= st * feat_f[r_psi, f]
+                            for f in range(d_raw):
+                                V_R[p, f] -= st * feat_f[0, f]
                     else:
                         lbl_f[LF_ALPHA, ell] = al
                         lbl_f[LF_STEP, p] = st
@@ -981,13 +930,13 @@ def _phase2_update_inner(
             w_pos = _cb_wpos(pi_hat[ell]) if loss_mode == 1 else 1.0
             if n_aw > 0 and lbl_b[LB_AWAK, ell] != 0:
                 dot = 0.0
-                if n_nz_psi > 0:
+                if n_nz_phi > 0:
                     if is_dense:
-                        for f in range(d_psi):
-                            dot += V_R[p, f] * feat_f[r_psi, f]
+                        for f in range(d_raw):
+                            dot += V_R[p, f] * feat_f[0, f]
                     else:
-                        for i in range(n_nz_psi):
-                            dot += feat_f[r_nz, i] * V_T[feat_i[r_idx, i], p]
+                        for i in range(n_nz_phi):
+                            dot += feat_f[1, i] * V_T[feat_i[i], p]
                 pr = _sig(lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell])
                 if do_cal and yv == 1:
                     H_pos[ell, 0] += cal_Z
@@ -998,17 +947,17 @@ def _phase2_update_inner(
             g = _loss_grad(pr, yv, loss_mode, w_pos)
             lbl_f[LF_B, ell] -= lr_lbl * g
             lbl_updates += 1
-            if n_nz_psi > 0:
-                al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_psi_sq, opt_id)
+            if n_nz_phi > 0:
+                al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_phi_sq, opt_id)
                 if is_dense:
                     if al < 1e-4:
-                        for f in range(d_psi):
-                            V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[r_psi, f]
+                        for f in range(d_raw):
+                            V_R[p, f] = V_R[p, f] * al - (st * al) * feat_f[0, f]
                         lbl_f[LF_ALPHA, ell] = 1.0
                     else:
                         lbl_f[LF_ALPHA, ell] = al
-                        for f in range(d_psi):
-                            V_R[p, f] -= st * feat_f[r_psi, f]
+                        for f in range(d_raw):
+                            V_R[p, f] -= st * feat_f[0, f]
                 else:
                     lbl_f[LF_ALPHA, ell] = al
                     lbl_f[LF_STEP, p] = st
@@ -1016,7 +965,7 @@ def _phase2_update_inner(
                 lbl_f[LF_STEP, p] = 0.0
 
         # Single-pass cache-optimal sparse act_W_T + V_T update with contiguous span merging!
-        if (not is_dense) and n_nz_psi > 0:
+        if (not is_dense) and n_nz_phi > 0:
             n_sp = 0
             for ui in range(n_upd_cl):
                 s = act_i[AI_ADMS, ui]
@@ -1032,42 +981,23 @@ def _phase2_update_inner(
             if sing_end > sing_start and n_sp > 0 and act_i[AI_SP1, n_sp - 1] == sing_start:
                 act_i[AI_SP1, n_sp - 1] = sing_end
                 sing_merged = True
-            if (not use_dq) and n_nz_phi > 0 and n_m > 0:
-                for i in range(n_nz_psi):
-                    f = feat_i[0, i]
-                    v = feat_f[2, i]
-                    for s in range(n_m):
-                        act_W_T[f, s] -= v * act_f[AF_ASTEP, s]
-                    for sp in range(n_sp):
-                        p0 = act_i[AI_SP0, sp]
-                        p1 = act_i[AI_SP1, sp]
-                        for p in range(p0, p1):
-                            V_T[f, p] -= v * lbl_f[LF_STEP, p]
-                    if (not sing_merged) and sing_end > sing_start:
-                        for p in range(sing_start, sing_end):
-                            V_T[f, p] -= v * lbl_f[LF_STEP, p]
-            else:
-                if n_nz_phi > 0 and n_m > 0:
-                    for i in range(n_nz_phi):
-                        f = feat_i[0, i]
-                        v = feat_f[2, i]
-                        for s in range(n_m):
-                            act_W_T[f, s] -= v * act_f[AF_ASTEP, s]
-                for i in range(n_nz_psi):
-                    f = feat_i[r_idx, i]
-                    v = feat_f[r_nz, i]
-                    for sp in range(n_sp):
-                        p0 = act_i[AI_SP0, sp]
-                        p1 = act_i[AI_SP1, sp]
-                        for p in range(p0, p1):
-                            V_T[f, p] -= v * lbl_f[LF_STEP, p]
-                    if (not sing_merged) and sing_end > sing_start:
-                        for p in range(sing_start, sing_end):
-                            V_T[f, p] -= v * lbl_f[LF_STEP, p]
+            for i in range(n_nz_phi):
+                f = feat_i[i]
+                v = feat_f[1, i]
+                for s in range(n_m):
+                    act_W_T[f, s] -= v * act_f[AF_ASTEP, s]
+                for sp in range(n_sp):
+                    p0 = act_i[AI_SP0, sp]
+                    p1 = act_i[AI_SP1, sp]
+                    for p in range(p0, p1):
+                        V_T[f, p] -= v * lbl_f[LF_STEP, p]
+                if (not sing_merged) and sing_end > sing_start:
+                    for p in range(sing_start, sing_end):
+                        V_T[f, p] -= v * lbl_f[LF_STEP, p]
             if n_miss_p > 0:
-                for i in range(n_nz_psi):
-                    f = feat_i[r_idx, i]
-                    v = feat_f[r_nz, i]
+                for i in range(n_nz_phi):
+                    f = feat_i[i]
+                    v = feat_f[1, i]
                     for mi in range(n_miss_p):
                         p = drift_i[DI_TCH, mi]
                         V_T[f, p] -= v * lbl_f[LF_STEP, p]
@@ -1082,7 +1012,7 @@ def _phase2_update_inner(
                     ell = lbl_i[LI_PERM, p]
                     al = lbl_f[LF_ALPHA, ell]
                     if al < 1e-4:
-                        for f in range(d_psi):
+                        for f in range(d_raw):
                             V_T[f, p] *= al
                         lbl_f[LF_ALPHA, ell] = 1.0
             for mi in range(n_miss_p):
@@ -1090,7 +1020,7 @@ def _phase2_update_inner(
                 ell = lbl_i[LI_PERM, p]
                 al = lbl_f[LF_ALPHA, ell]
                 if al < 1e-4:
-                    for f in range(d_psi):
+                    for f in range(d_raw):
                         V_T[f, p] *= al
                     lbl_f[LF_ALPHA, ell] = 1.0
 
@@ -1200,7 +1130,7 @@ def step_learn_nb(
     H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
     ring_f: np.ndarray, ring_i: np.ndarray, ring_cap_fi: int,
-    n_nz_phi: int, n_nz_psi: int,
+    n_nz_phi: int,
 ) -> tuple[int, int, int, float, int, int, int, int, int, int, int, int, int, int, int, int]:
     """Fused Phase-1 stats + circular replay ring + in-kernel ADWIN + Phase-2 update."""
     L = lbl_f.shape[1]
@@ -1243,7 +1173,7 @@ def step_learn_nb(
             ring_i[rslot, 1] = -2
         elif n_nz_phi <= ring_cap_fi:
             for i in range(n_nz_phi):
-                f = feat_i[0, i]
+                f = feat_i[i]
                 ring_i[rslot, 3 + i] = f
                 ring_f[rslot, i] = x[f]
             ring_i[rslot, 1] = n_nz_phi
@@ -1334,7 +1264,7 @@ def step_learn_nb(
         x, y_t, scaler_f, feat_f, feat_i, V_R, V_T, act_W_R, act_W_T,
         lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, adw_b, drift_f, drift_i,
         cl_offsets, pi_hat, H_pos, H_neg, D_mat, fparams, iparams, state_f, state_i,
-        n_nz_phi, n_nz_psi, c_t, q_t,
+        n_nz_phi, c_t, q_t,
     )
     return c_t, tp_tot, missed_cnt, q_t, au, lu, npm, nh, nadm, aml, awm, 0, nas, nba, 1, ring_ovf
 
@@ -1349,13 +1279,13 @@ def step_update_only_nb(
     cl_offsets: np.ndarray, pi_hat: np.ndarray,
     H_pos: np.ndarray, H_neg: np.ndarray, D_mat: np.ndarray,
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
-    n_nz_phi: int, n_nz_psi: int, c_t: int, q_t: float,
+    n_nz_phi: int, c_t: int, q_t: float,
 ) -> tuple[int, int, int, int, int, int, int, int, int]:
     return _phase2_update_inner(
         x, y_t, scaler_f, feat_f, feat_i, V_R, V_T, act_W_R, act_W_T,
         lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, adw_b, drift_f, drift_i,
         cl_offsets, pi_hat, H_pos, H_neg, D_mat, fparams, iparams, state_f, state_i,
-        n_nz_phi, n_nz_psi, c_t, q_t,
+        n_nz_phi, c_t, q_t,
     )
 
 
@@ -1365,7 +1295,7 @@ def step_update_only_nb(
 @njit(cache=True, fastmath=True)
 def _replay_inner(
     V_R: np.ndarray, V_T: np.ndarray, act_W_R: np.ndarray, act_W_T: np.ndarray,
-    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int, n_nz_psi: int,
+    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int,
     slot: int, o0: int, o1: int, use_act: bool, is_comm: bool, w_ap: float, lw_ap: float,
     lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray,
     act_f: np.ndarray, act_i: np.ndarray, y_t: np.ndarray, pi_hat: np.ndarray,
@@ -1374,7 +1304,6 @@ def _replay_inner(
 ) -> tuple[int, int]:
     fl = int(iparams[IP_FLAGS])
     is_dense = (fl & FL_DENSE) != 0
-    use_dq = (fl & FL_DIAG_QUAD) != 0
     do_cal = (fl & FL_DO_CAL) != 0
     lr_act, lr_lbl, l2 = fparams[FP_LRA], fparams[FP_LRL], fparams[FP_L2]
     beta_opt, eps_opt, mu_sh = fparams[FP_BETA], fparams[FP_EPS], fparams[FP_MUSH]
@@ -1382,15 +1311,22 @@ def _replay_inner(
     n_dormant = int(state_i[SI_NDORM])
     cal_Z = state_f[SF_CAL_Z]
     inv_beta = 1.0 / beta_opt
-    r_psi = 1 if use_dq else 0
-    r_nz = 3 if use_dq else 2
-    r_idx = 1 if use_dq else 0
     act_sc = 0
     h_s = 0.0
+    d_raw = V_R.shape[1] if is_dense else V_T.shape[0]
+    phi_sq = 0.0
+    if is_dense:
+        for f in range(d_raw):
+            v = feat_f[0, f]
+            phi_sq += v * v
+    else:
+        for i in range(n_nz_phi):
+            v = feat_f[1, i]
+            phi_sq += v * v
+    mean_phi_sq = phi_sq / (n_nz_phi if n_nz_phi > 0 else 1)
 
     if use_act:
         act_sc = 1
-        d_raw = act_W_R.shape[1] if is_dense else act_W_T.shape[0]
         dot_a = 0.0
         if n_nz_phi > 0:
             if is_dense:
@@ -1398,7 +1334,7 @@ def _replay_inner(
                     dot_a += act_W_R[slot, f] * feat_f[0, f]
             else:
                 for i in range(n_nz_phi):
-                    dot_a += feat_f[2, i] * act_W_T[feat_i[0, i], slot]
+                    dot_a += feat_f[1, i] * act_W_T[feat_i[i], slot]
         u_c = act_f[AF_ALPHA, slot] * dot_a + act_f[AF_XI, slot]
         s_c = _sig(u_c)
         if is_comm:
@@ -1412,44 +1348,24 @@ def _replay_inner(
         err_a = w_ap * (s_c - 1.0) if pc == 1 else s_c
         act_f[AF_XI, slot] -= lr_act * err_a
         if n_nz_phi > 0:
-            phi_sq = 0.0
-            if is_dense:
-                for f in range(d_raw):
-                    v = feat_f[0, f]
-                    phi_sq += v * v
-            else:
-                for i in range(n_nz_phi):
-                    v = feat_f[2, i]
-                    phi_sq += v * v
-            aa, ast = _step_row(act_f, AF_ALPHA, AF_Z, AF_G, slot, err_a, lr_act, 1.0 - lr_act * l2, inv_beta, eps_opt, phi_sq / n_nz_phi, opt_id)
+            aa, ast = _step_row(act_f, AF_ALPHA, AF_Z, AF_G, slot, err_a, lr_act, 1.0 - lr_act * l2, inv_beta, eps_opt, mean_phi_sq, opt_id)
             act_f[AF_ALPHA, slot] = aa
             if is_dense:
                 for f in range(d_raw):
                     act_W_R[slot, f] -= ast * feat_f[0, f]
             else:
                 for i in range(n_nz_phi):
-                    act_W_T[feat_i[0, i], slot] -= ast * feat_f[2, i]
+                    act_W_T[feat_i[i], slot] -= ast * feat_f[1, i]
         act_i[AI_AGE, slot] += 1
 
-    d_psi = V_R.shape[1] if is_dense else V_T.shape[0]
     if not is_dense:
         for p in range(o0, o1):
             lbl_f[LF_STEP, p] = 0.0
-        for i in range(n_nz_psi):
-            f = feat_i[r_idx, i]
-            v = feat_f[r_nz, i]
+        for i in range(n_nz_phi):
+            f = feat_i[i]
+            v = feat_f[1, i]
             for p in range(o0, o1):
                 lbl_f[LF_STEP, p] += v * V_T[f, p]
-    psi_sq = 0.0
-    if is_dense:
-        for f in range(d_psi):
-            v = feat_f[r_psi, f]
-            psi_sq += v * v
-    else:
-        for i in range(n_nz_psi):
-            v = feat_f[r_nz, i]
-            psi_sq += v * v
-    mean_psi_sq = psi_sq / (n_nz_psi if n_nz_psi > 0 else 1)
     decay_l = 1.0 - lr_lbl * l2
     lbl_cnt = 0
 
@@ -1462,9 +1378,9 @@ def _replay_inner(
             continue
         if is_dense:
             dot = 0.0
-            if n_nz_psi > 0:
-                for f in range(d_psi):
-                    dot += V_R[p, f] * feat_f[r_psi, f]
+            if n_nz_phi > 0:
+                for f in range(d_raw):
+                    dot += V_R[p, f] * feat_f[0, f]
         else:
             dot = lbl_f[LF_STEP, p]
         z = lbl_f[LF_ALPHA, ell] * dot + lbl_f[LF_B, ell]
@@ -1484,20 +1400,20 @@ def _replay_inner(
             lbl_f[LF_ASH, ell] = 0.0 if ash < 0.0 else (1.5 if ash > 1.5 else ash)
         lbl_f[LF_B, ell] -= lr_lbl * g
         lbl_cnt += 1
-        if n_nz_psi > 0:
-            al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_psi_sq, opt_id)
+        if n_nz_phi > 0:
+            al, st = _step_row(lbl_f, LF_ALPHA, LF_Z, LF_G, ell, g, lr_lbl, decay_l, inv_beta, eps_opt, mean_phi_sq, opt_id)
             lbl_f[LF_ALPHA, ell] = al
             if is_dense:
-                for f in range(d_psi):
-                    V_R[p, f] -= st * feat_f[r_psi, f]
+                for f in range(d_raw):
+                    V_R[p, f] -= st * feat_f[0, f]
             else:
                 lbl_f[LF_STEP, p] = st
         elif not is_dense:
             lbl_f[LF_STEP, p] = 0.0
-    if (not is_dense) and n_nz_psi > 0:
-        for i in range(n_nz_psi):
-            f = feat_i[r_idx, i]
-            v = feat_f[r_nz, i]
+    if (not is_dense) and n_nz_phi > 0:
+        for i in range(n_nz_phi):
+            f = feat_i[i]
+            v = feat_f[1, i]
             for p in range(o0, o1):
                 V_T[f, p] -= v * lbl_f[LF_STEP, p]
     return act_sc, lbl_cnt
@@ -1513,12 +1429,11 @@ def single_cluster_replay_nb(
     fparams: np.ndarray, iparams: np.ndarray, state_f: np.ndarray, state_i: np.ndarray,
     H_pos: np.ndarray, H_neg: np.ndarray,
 ) -> tuple[int, int]:
-    use_dq = (int(iparams[IP_FLAGS]) & FL_DIAG_QUAD) != 0
-    n_nz_phi, n_nz_psi, _ = transform_and_psi_nb(xr, scaler_f, feat_f, feat_i, state_f[SF_SCAL_CL], use_dq, False)
+    n_nz_phi = transform_phi_nb(xr, scaler_f, feat_f, feat_i, state_f[SF_SCAL_CL])
     if n_nz_phi < 0:
         return 0, 0
     return _replay_inner(
-        V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi, n_nz_psi,
+        V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi,
         slot, o0, o1, use_act, is_comm, w_ap, lw_ap,
         lbl_f, lbl_i, lbl_b, act_f, act_i, y_t, pi_hat, fparams, iparams, state_f, state_i, H_pos, H_neg,
     )
@@ -2214,8 +2129,8 @@ def warmup_all_kernels() -> None:
     x = np.ones(4, dtype=np.float64)
     yt = np.array([1, 0, 0, 0], dtype=np.int8)
     sf = np.ones((3, 4), dtype=np.float64)
-    ff = np.zeros((4, 8), dtype=np.float64)
-    fi = np.zeros((2, 8), dtype=np.int64)
+    ff = np.zeros((2, 4), dtype=np.float64)
+    fi = np.zeros(4, dtype=np.int64)
     V_R = np.zeros((4, 4)); V_T = np.zeros((4, 4))
     aWR = np.zeros((2, 4)); aWT = np.zeros((4, 2))
     lf = np.zeros((N_LF, 4)); lf[LF_ALPHA] = 1.0; lf[LF_Z] = 1.0; lf[LF_THETA] = 0.5
@@ -2236,9 +2151,9 @@ def warmup_all_kernels() -> None:
     rf = np.zeros((4, 4), dtype=np.float64)
     ri = np.zeros((4, 7), dtype=np.int64)
 
-    n_nz, n_nz_p, _, _, _, _ = step_predict_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, coff, s1, pi, fp, ip, stf, sti)
-    step_learn_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, rf, ri, 0, n_nz, n_nz_p)
-    step_update_only_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, n_nz, n_nz_p, 1, 1.0)
+    n_nz, _, _, _ = step_predict_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, coff, s1, pi, fp, ip, stf, sti)
+    step_learn_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, rf, ri, 0, n_nz)
+    step_update_only_nb(x, yt, sf, ff, fi, V_R, V_T, aWR, aWT, lf, li, lb, af, ai, ab, adwb, df, di, coff, pi, Hp, Hn, Dm, fp, ip, stf, sti, n_nz, 1, 1.0)
     single_cluster_replay_nb(x, sf, ff, fi, V_R, V_T, aWR, aWT, 0, 0, 2, True, True, 1.0, 0.0, lf, li, lb, af, ai, yt, pi, fp, ip, stf, sti, Hp, Hn)
     scaler_update_nb(x, fi, n_nz, sf, stf)
 
