@@ -37,15 +37,15 @@ from clasp_kernels import (
     DI_ABN, DI_DEN, DI_FIDX, DI_NA, DI_NB, DI_PCNT, DI_TCH, DI_TCUT, DI_TP, DI_WWID,
     FL_ACT_POSW, FL_ADM_ONLY_S1, FL_COUPLED, FL_DENSE, FL_DENSE_PAIRS,
     FL_DO_CAL, FL_DO_COOC, FL_DO_EMA_MON, FL_DO_MISS_MON,
-    FL_DO_SCALER, FL_DO_STRUCT, FL_FAST_UPD, FL_GATED, FL_MECH_A1, FL_MULTI_DORM,
+    FL_DO_SCALER, FL_DO_STRUCT, FL_EMPTY_RESCUE, FL_FAST_UPD, FL_GATED, FL_MECH_A1, FL_MULTI_DORM,
     FL_TRACK_PAIRS,
-    FP_BETA, FP_DLTDRF, FP_DLTLOC, FP_DLTMAR, FP_EPS, FP_L2, FP_LRA, FP_LRL, FP_LTAUG, FP_MONG, FP_MONG2, FP_MUSH,
+    FP_BETA, FP_DLTDRF, FP_DLTLOC, FP_DLTMAR, FP_EMPRATE, FP_EPS, FP_L2, FP_LRA, FP_LRL, FP_LTAUG, FP_MONG, FP_MONG2, FP_MUSH,
     IP_BURN, IP_DRIFT, IP_FLAGS, IP_GBINS, IP_LOSS, IP_OPT, IP_SEND, IP_SSTART,
     LB_AWAK, LB_DORM, LB_YHAT,
     LF_ALPHA, LF_ASH, LF_B, LF_DOTS, LF_G, LF_GSCORE, LF_GSH, LF_NTILDE, LF_PRAW, LF_STEP, LF_THETA, LF_Z,
     LI_INVPERM, LI_L2ORD, LI_L2SLOT, LI_PERM, LI_POS, LI_PRED, LI_RPOS,
     N_AB, N_AF, N_AI, N_DF, N_DI, N_FP, N_IP, N_LB, N_LF, N_LI, N_SF, N_SI,
-    SF_CAL_G, SF_CAL_Z, SF_COOC_G, SF_COOC_W, SF_COOC_Z, SF_DENS_EMA,
+    SF_CAL_G, SF_CAL_W, SF_CAL_Z, SF_COOC_G, SF_COOC_W, SF_COOC_Z, SF_DENS_EMA, SF_EMPTY_EMA,
     SF_SCAL_CL, SF_SCAL_FL, SF_SCAL_G, SF_SCAL_Z,
     SI_ADM_TICK, SI_CHK_INT, SI_NAW, SI_NDORM, SI_NK, SI_NPOSK, SI_NPRED, SI_RHEAD, SI_RLEN, SI_TIDX,
     ht_insert_pairs_nb,
@@ -131,15 +131,18 @@ class CLASPConfig:
     admitted_only_stage1: bool = False
     use_transfer: bool = True
 
-    # Calibration
+    # Calibration & Causal Empty-Set Rescue
     cal_mode: str = "v2_flat"  # "v2_flat", "v2_hier", "none"
     lambda_cal: float = 1.0 / 500.0
     cal_period: int = 100
     beta_f: float = 0.65
-    eta_hl: float = 0.02
-    rho_min_cal: float = 0.90
+    eta_hl: float = 0.005
+    lam_hl_cal: float = 0.50
+    rho_min_cal: float = 0.0
     n_min_pos_cal: float = 10.0
     default_theta: float = 0.50
+    empty_set_rescue: bool = True
+    empty_rescue_rate: float = 0.05
 
     # Two-Tier Cluster-Local Drift Recovery
     drift_mode: str = "local_f1"  # "local_f1", "global_f1", "none"
@@ -170,6 +173,10 @@ class CLASPConfig:
             raise ValueError("m_max must be >= 2")
         if self.event_history_size < 1:
             raise ValueError("event_history_size must be >= 1")
+        if self.lam_hl_cal < 0.0:
+            raise ValueError("lam_hl_cal must be >= 0.0")
+        if not (0.0 <= self.empty_rescue_rate <= 1.0):
+            raise ValueError("empty_rescue_rate must be in [0.0, 1.0]")
 
 
 def flat_br_config(**overrides: Any) -> CLASPConfig:
@@ -416,8 +423,9 @@ class CLASP:
             if cfg.cal_mode == "none"
             else LazyHistogramCalibrator(
                 L=L, lambda_cal=cfg.lambda_cal, cal_period=cfg.cal_period, beta_f=cfg.beta_f,
-                eta_hl=cfg.eta_hl, rho_min=cfg.rho_min_cal, n_min_pos=cfg.n_min_pos_cal,
-                default_theta=cfg.default_theta, hierarchical=(cfg.cal_mode == "v2_hier"),
+                eta_hl=cfg.eta_hl, rho_min=cfg.rho_min_cal, lam_hl=cfg.lam_hl_cal,
+                n_min_pos=cfg.n_min_pos_cal, default_theta=cfg.default_theta,
+                hierarchical=(cfg.cal_mode == "v2_hier"),
             )
         )
         if self.cal is not None:
@@ -441,7 +449,7 @@ class CLASP:
         self._fparams = np.array(
             [cfg.lr_act, cfg.lr_lbl, cfg.l2, cfg.beta_opt, cfg.eps_opt, cfg.mu_sh,
              self._logit_tau_g, self._adm_mon.gamma, self._adm_mon.g2, 0.002,
-             cfg.delta_drift, cfg.delta_drift_margin],
+             cfg.delta_drift, cfg.delta_drift_margin, cfg.empty_rescue_rate],
             dtype=np.float64,
         )
         self._iparams = np.array(
@@ -456,10 +464,12 @@ class CLASP:
         self._state_f[SF_SCAL_CL] = cfg.scaler_clip
         self._state_f[SF_CAL_Z] = 1.0
         self._state_f[SF_CAL_G] = self.cal.gamma if self.cal is not None else 1.0
+        self._state_f[SF_CAL_W] = 0.0
         self._state_f[SF_COOC_Z] = 1.0
         self._state_f[SF_COOC_G] = self.cooc.gamma
         self._state_f[SF_COOC_W] = 0.0
         self._state_f[SF_DENS_EMA] = -1.0
+        self._state_f[SF_EMPTY_EMA] = 0.5
         self._state_i = np.zeros(N_SI, dtype=np.int64)
         self._state_i[SI_CHK_INT] = cfg.adwin_clock
         self._state_i[SI_NK] = 1
@@ -861,6 +871,7 @@ class CLASP:
                 if global_reset:
                     self.cal.reset_all(count_reset=True)
                     self._state_f[SF_CAL_Z] = 1.0
+                    self._state_f[SF_CAL_W] = 0.0
                 else:
                     self.cal.reset_labels(lbls)
 
@@ -1379,12 +1390,14 @@ class CLASP:
     # Public Prequential API: 2-Call Fused Predict & Learn
     # ------------------------------------------------------------------
     def _run_predict_kernel(
-        self, x: np.ndarray, pi_hat: np.ndarray
+        self, x: np.ndarray, pi_hat: np.ndarray, allow_rescue: bool = True
     ) -> Tuple[int, bool, int, int, int, int]:
         is_gated = self.clustering_enabled and self.has_partitioned and self.gating_enabled
         ip = self._iparams
         ip[IP_SSTART] = self._sing_start
         ip[IP_SEND] = self._sing_start + self._n_active_sing
+        self._state_i[SI_TIDX] = self.samples_seen
+        rescue_fl = FL_EMPTY_RESCUE if (allow_rescue and self.config.empty_set_rescue) else 0
 
         for _ in range(2):
             is_d_now = self._layout == "R"
@@ -1393,6 +1406,7 @@ class CLASP:
                 | (FL_GATED if is_gated else 0)
                 | (FL_DENSE if is_d_now else 0)
                 | (FL_MULTI_DORM if self._multi_has_dormant else 0)
+                | rescue_fl
             )
             V_R = self._V_R if is_d_now else self._empty_2d
             V_T = self._V_T if not is_d_now else self._empty_2d
@@ -1693,6 +1707,7 @@ class CLASP:
             self._sync_cooc_from_state()
             if self.cal is not None:
                 self.cal.Z = float(self._state_f[SF_CAL_Z])
+                self.cal.W_tilde = float(self._state_f[SF_CAL_W])
                 self.cal.calibrate_fast(self.label_to_ord, len(self._ordered_cids))
             self._update_gating_guard(self.cooc.marginals()[2], periodic_live_check=True)
 
@@ -1809,7 +1824,7 @@ class CLASP:
 
         if did_replay and (not self.global_replay_active) and len(Q_active) < len(self._ordered_cids):
             n_nz_phi, is_d_phi, _, _, _, _ = self._run_predict_kernel(
-                features, pi_hat
+                features, pi_hat, allow_rescue=False
             )
 
         # Awaken any newly positive dormant labels (at most L times total)
@@ -1889,8 +1904,10 @@ class CLASP:
             if not Q_active:
                 if do_cal and self.cal is not None:
                     self.cal.Z = float(self._state_f[SF_CAL_Z])
+                    self.cal.W_tilde = float(self._state_f[SF_CAL_W])
                     self.cal.advance_clock()
                     self._state_f[SF_CAL_Z] = self.cal.Z
+                    self._state_f[SF_CAL_W] = self.cal.W_tilde
                 if ungated:
                     act_idx = self._arange_L if self._n_dormant == 0 else (~self.dormant_mask).nonzero()[0]
                     if act_idx.size > 0:
@@ -1937,7 +1954,7 @@ class CLASP:
                     if self.Q_rep[cid]:
                         self.Q_rep[cid].popleft()
                 xr, yr = self._unpack_replay_into_bufs(item)
-                n_nz_phi, is_d_phi, act_sc_r, lbl_sc_r, _, _ = self._run_predict_kernel(xr, pi_hat)
+                n_nz_phi, is_d_phi, act_sc_r, lbl_sc_r, _, _ = self._run_predict_kernel(xr, pi_hat, allow_rescue=False)
                 self._replayed_samples += 1
                 self._replayed_activators_scored += act_sc_r
                 self._replayed_labels_scored += lbl_sc_r
@@ -2037,6 +2054,7 @@ class CLASP:
 
         if drained and self.cal is not None:
             self.cal.Z = float(self._state_f[SF_CAL_Z])
+            self.cal.W_tilde = float(self._state_f[SF_CAL_W])
             sub_lbls = [ell for c in drained for ell in self.cluster_members.get(c, [])]
             sub_arr = None if len(sub_lbls) == self.L else np.asarray(sub_lbls, dtype=np.int64)
             self.cal.calibrate_fast(self.label_to_ord, len(self._ordered_cids), sub_arr)
@@ -2110,9 +2128,11 @@ class CLASP:
             self._live_labels_trained += int(idx.size)
             if self.cal is not None:
                 self.cal.Z = float(self._state_f[SF_CAL_Z])
+                self.cal.W_tilde = float(self._state_f[SF_CAL_W])
                 self.cal.advance_clock()
                 self.cal.add_subset(idx, self._g_buf[idx], y_t)
                 self._state_f[SF_CAL_Z] = self.cal.Z
+                self._state_f[SF_CAL_W] = self.cal.W_tilde
         if record_metrics and not ungated:
             n_hit = sum(1 for s in pos_slots if self._adm_buf[s] == 1)
             self._true_cluster_count += len(pos_slots)

@@ -467,6 +467,7 @@ class LazyHistogramCalibrator:
         beta_f: float = 1.0,
         eta_hl: float = 0.02,
         rho_min: float = 0.90,
+        lam_hl: float = 0.0,
         n_min_pos: float = 20.0,
         default_theta: float = 0.50,
         hierarchical: bool = False,
@@ -478,6 +479,7 @@ class LazyHistogramCalibrator:
         self.beta2 = self.beta_f * self.beta_f
         self.eta_hl = float(eta_hl)
         self.rho_min = float(rho_min)
+        self.lam_hl = float(lam_hl)
         self.n_min_pos = float(n_min_pos)
         self.default_theta = float(default_theta)
         self.hierarchical = bool(hierarchical)
@@ -501,6 +503,7 @@ class LazyHistogramCalibrator:
             self.H_pos = np.zeros((self.L, self.G + 1), dtype=np.float64)
             self.H_neg = np.zeros((self.L, self.G + 1), dtype=np.float64)
         self.Z = 1.0
+        self.W_tilde = 0.0
         self.steps = 0
         if count_reset:
             self.reset_count += 1
@@ -521,7 +524,9 @@ class LazyHistogramCalibrator:
                 inv = 1.0 / self.Z
                 self.H_pos *= inv
                 self.H_neg *= inv
+                self.W_tilde *= inv
                 self.Z = 1.0
+        self.W_tilde += self.Z
         self.steps += 1
 
     def add_all(self, scores: np.ndarray, y_t: np.ndarray, pos_labels: np.ndarray) -> None:
@@ -564,11 +569,15 @@ class LazyHistogramCalibrator:
         fn = np.maximum(0.0, n_pos[:, None] - tp)
 
         b2 = self.beta2
-        obj = ((1.0 + b2) * tp) / ((1.0 + b2) * tp + b2 * fn + fp + 1e-8) - self.pen[None, :]
-        rec = tp / np.maximum(1e-8, n_pos[:, None])
-        feasible = rec >= (self.rho_min * rec[:, self.idx_default : self.idx_default + 1] - 1e-12)
-        feasible[:, self.idx_default] = True
-        return self.grid[np.argmax(np.where(feasible, obj, -1e9), axis=1)], n_pos
+        w_tot = max(1.0, self.W_tilde * inv_z)
+        hl_pen = self.lam_hl * ((fp + fn) / w_tot) if self.lam_hl > 0.0 else 0.0
+        obj = ((1.0 + b2) * tp) / ((1.0 + b2) * tp + b2 * fn + fp + 1e-8) - hl_pen - self.pen[None, :]
+        if self.rho_min > 0.0:
+            rec = tp / np.maximum(1e-8, n_pos[:, None])
+            feasible = rec >= (self.rho_min * rec[:, self.idx_default : self.idx_default + 1] - 1e-12)
+            feasible[:, self.idx_default] = True
+            obj = np.where(feasible, obj, -1e9)
+        return self.grid[np.argmax(obj, axis=1)], n_pos
 
     def calibrate_fast(
         self,
@@ -578,9 +587,11 @@ class LazyHistogramCalibrator:
     ) -> None:
         self.optimization_attempts += 1
         sub = subset_idx if subset_idx is not None else np.empty(0, dtype=np.int64)
+        inv_z = 1.0 / self.Z
+        w_tot = self.W_tilde * inv_z
         changed = calibrate_nb(
-            self.H_pos, self.H_neg, 1.0 / self.Z, self.beta2,
-            self.pen, self.grid, self.idx_default, self.rho_min,
+            self.H_pos, self.H_neg, inv_z, w_tot, self.beta2,
+            self.pen, self.grid, self.idx_default, self.rho_min, self.lam_hl,
             self.n_min_pos, self.default_theta, self.hierarchical,
             l2ord, int(n_k), sub, self.thetas,
         )

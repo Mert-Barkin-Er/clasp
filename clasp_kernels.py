@@ -47,10 +47,10 @@ ADW_CAP = 40
 
 # state_f / state_i indices
 SF_SCAL_Z, SF_SCAL_G, SF_SCAL_FL, SF_SCAL_CL = 0, 1, 2, 3
-SF_CAL_Z, SF_CAL_G = 4, 5
-SF_COOC_Z, SF_COOC_G, SF_COOC_W = 6, 7, 8
-SF_DENS_EMA = 9
-N_SF = 10
+SF_CAL_Z, SF_CAL_G, SF_CAL_W = 4, 5, 6
+SF_COOC_Z, SF_COOC_G, SF_COOC_W = 7, 8, 9
+SF_DENS_EMA, SF_EMPTY_EMA = 10, 11
+N_SF = 12
 
 SI_ADM_TICK, SI_CHK_INT, SI_NK, SI_NDORM, SI_NAW, SI_TIDX, SI_NPRED, SI_NPOSK, SI_RHEAD, SI_RLEN = (
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9
@@ -58,10 +58,10 @@ SI_ADM_TICK, SI_CHK_INT, SI_NK, SI_NDORM, SI_NAW, SI_TIDX, SI_NPRED, SI_NPOSK, S
 N_SI = 10
 
 # fparams / iparams indices
-FP_LRA, FP_LRL, FP_L2, FP_BETA, FP_EPS, FP_MUSH, FP_LTAUG, FP_MONG, FP_MONG2, FP_DLTLOC, FP_DLTDRF, FP_DLTMAR = (
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+FP_LRA, FP_LRL, FP_L2, FP_BETA, FP_EPS, FP_MUSH, FP_LTAUG, FP_MONG, FP_MONG2, FP_DLTLOC, FP_DLTDRF, FP_DLTMAR, FP_EMPRATE = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
 )
-N_FP = 12
+N_FP = 13
 
 IP_OPT, IP_LOSS, IP_BURN, IP_SSTART, IP_SEND, IP_FLAGS, IP_GBINS, IP_DRIFT = 0, 1, 2, 3, 4, 5, 6, 7
 N_IP = 8
@@ -83,6 +83,7 @@ FL_TRACK_PAIRS = 4096
 FL_DO_STRUCT = 8192
 FL_DO_MISS_MON = 16384
 FL_FAST_UPD = 32768
+FL_EMPTY_RESCUE = 65536
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +360,7 @@ def scaler_update_nb(x: np.ndarray, feat_i: np.ndarray, n_nz: int, scaler_f: np.
 @njit(cache=True, fastmath=True)
 def _predict_ungated_inner(
     V_R: np.ndarray, V_T: np.ndarray, feat_f: np.ndarray, feat_i: np.ndarray,
-    n_nz_phi: int, is_dense: bool, n_dormant: int, loss_mode: int,
+    n_nz_phi: int, is_dense: bool, n_dormant: int, loss_mode: int, do_rescue: bool,
     lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray, pi_hat: np.ndarray,
 ) -> tuple[int, int]:
     L = lbl_f.shape[1]
@@ -399,13 +400,31 @@ def _predict_ungated_inner(
         else:
             lbl_b[LB_YHAT, ell] = 0
         n_scored += 1
+    if do_rescue and n_pred == 0:
+        best_ell = -1
+        best_rat = 0.0
+        for p in range(L):
+            ell = lbl_i[LI_PERM, p]
+            if n_dormant > 0 and lbl_b[LB_DORM, ell] != 0:
+                continue
+            sc = lbl_f[LF_GSCORE, ell]
+            if sc > 0.0:
+                th = lbl_f[LF_THETA, ell]
+                rat = sc / (th if th > 0.05 else 0.05)
+                if rat > best_rat:
+                    best_rat = rat
+                    best_ell = ell
+        if best_ell >= 0:
+            lbl_b[LB_YHAT, best_ell] = 1
+            lbl_i[LI_PRED, 0] = best_ell
+            n_pred = 1
     return n_scored, n_pred
 
 
 @njit(cache=True, fastmath=True)
 def _predict_gated_inner(
     V_R: np.ndarray, V_T: np.ndarray, act_W_R: np.ndarray, act_W_T: np.ndarray,
-    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int,
+    feat_f: np.ndarray, feat_i: np.ndarray, n_nz_phi: int, do_rescue: bool,
     lbl_f: np.ndarray, lbl_i: np.ndarray, lbl_b: np.ndarray,
     act_f: np.ndarray, act_i: np.ndarray, act_b: np.ndarray,
     cl_offsets: np.ndarray, stage1_out: np.ndarray, pi_hat: np.ndarray,
@@ -462,6 +481,17 @@ def _predict_gated_inner(
                 n_adm += 1
             else:
                 act_b[AB_ADM, s] = 0
+
+        if do_rescue and n_adm == 0:
+            best_s = 0
+            best_ug = act_f[AF_UGAT, 0]
+            for s in range(1, n_m):
+                if act_f[AF_UGAT, s] > best_ug:
+                    best_ug = act_f[AF_UGAT, s]
+                    best_s = s
+            act_b[AB_ADM, best_s] = 1
+            act_i[AI_ADMS, 0] = best_s
+            n_adm = 1
 
     for k in range(n_m, stage1_out.shape[0]):
         stage1_out[k] = 1.0
@@ -564,6 +594,38 @@ def _predict_gated_inner(
             n_pred += 1
         n_scored += 1
 
+    if do_rescue and n_pred == 0:
+        best_ell = -1
+        best_rat = 0.0
+        for ai in range(n_adm):
+            s = act_i[AI_ADMS, ai]
+            o0 = cl_offsets[s]
+            o1 = cl_offsets[s + 1]
+            for p in range(o0, o1):
+                ell = lbl_i[LI_PERM, p]
+                if multi_has_dorm and lbl_b[LB_DORM, ell] != 0:
+                    continue
+                sc = lbl_f[LF_GSCORE, ell]
+                if sc > 0.0:
+                    th = lbl_f[LF_THETA, ell]
+                    rat = sc / (th if th > 0.05 else 0.05)
+                    if rat > best_rat:
+                        best_rat = rat
+                        best_ell = ell
+        for p in range(sing_start, sing_end):
+            ell = lbl_i[LI_PERM, p]
+            sc = lbl_f[LF_GSCORE, ell]
+            if sc > 0.0:
+                th = lbl_f[LF_THETA, ell]
+                rat = sc / (th if th > 0.05 else 0.05)
+                if rat > best_rat:
+                    best_rat = rat
+                    best_ell = ell
+        if best_ell >= 0:
+            lbl_b[LB_YHAT, best_ell] = 1
+            lbl_i[LI_PRED, 0] = best_ell
+            n_pred = 1
+
     return n_scored, n_pred, n_adm
 
 
@@ -602,16 +664,21 @@ def step_predict_nb(
     if want_dense != is_dense:
         return n_nz_phi, -2, 0, 0
 
+    do_rescue = (
+        ((fl & FL_EMPTY_RESCUE) != 0)
+        and (int(state_i[SI_TIDX]) >= int(iparams[IP_BURN]))
+        and (state_f[SF_EMPTY_EMA] < fparams[FP_EMPRATE])
+    )
     if (fl & FL_GATED) != 0:
         n_sc, n_pr, n_adm = _predict_gated_inner(
-            V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi,
+            V_R, V_T, act_W_R, act_W_T, feat_f, feat_i, n_nz_phi, do_rescue,
             lbl_f, lbl_i, lbl_b, act_f, act_i, act_b, cl_offsets, stage1_out, pi_hat, fparams, iparams,
         )
         return n_nz_phi, n_sc, n_pr, n_adm
 
     n_sc, n_pr = _predict_ungated_inner(
         V_R, V_T, feat_f, feat_i, n_nz_phi, is_dense,
-        int(state_i[SI_NDORM]), int(iparams[IP_LOSS]), lbl_f, lbl_i, lbl_b, pi_hat,
+        int(state_i[SI_NDORM]), int(iparams[IP_LOSS]), do_rescue, lbl_f, lbl_i, lbl_b, pi_hat,
     )
     for k in range(stage1_out.shape[0]):
         stage1_out[k] = 1.0
@@ -679,8 +746,10 @@ def _phase2_update_inner(
                     for b in range(G_bins + 1):
                         H_pos[ell, b] *= inv
                         H_neg[ell, b] *= inv
+                state_f[SF_CAL_W] *= inv
                 cal_Z = 1.0
             state_f[SF_CAL_Z] = cal_Z
+        state_f[SF_CAL_W] += cal_Z
 
     phi_sq = 0.0
     d_raw = x.shape[0]
@@ -1159,6 +1228,8 @@ def step_learn_nb(
             if n_dormant > 0 and lbl_b[LB_DORM, ell] != 0:
                 n_aw_found += 1
     missed_cnt = c_t - tp_tot
+    a_emp = (1.0 / float(t_idx + 1)) if t_idx < 100 else 0.01
+    state_f[SF_EMPTY_EMA] = (1.0 - a_emp) * state_f[SF_EMPTY_EMA] + (a_emp if c_t == 0 else 0.0)
 
     # Push sample into preallocated circular replay ring (zero Python/GC allocation!)
     ring_ovf = 0
@@ -1841,23 +1912,25 @@ def ht_subgraph_to_csr_nb(
 
 @njit(cache=True, inline="always")
 def _opt_1d_hist(
-    hp: np.ndarray, hn: np.ndarray, G: int, inv_z: float, beta2: float,
-    pen: np.ndarray, grid: np.ndarray, idx_default: int, rho_min: float,
+    hp: np.ndarray, hn: np.ndarray, G: int, inv_z: float, W_tot: float, beta2: float,
+    pen: np.ndarray, grid: np.ndarray, idx_default: int, rho_min: float, lam_hl: float,
 ) -> tuple[float, float]:
     n_pos = 0.0
     for b in range(G + 1):
         n_pos += hp[b]
     n_pos *= inv_z
-    tp_c = 0.0
-    fp_c = 0.0
-    tp_def = 0.0
-    # First pass from G down to 1 to find tp at idx_default (bin idx_default + 1)
-    for g in range(G - 1, -1, -1):
-        tp_c += hp[g + 1] * inv_z
-        if g == idx_default:
-            tp_def = tp_c
-    rec_floor = rho_min * (tp_def / (n_pos if n_pos > 1e-8 else 1e-8)) - 1e-12
+    rec_floor = 0.0
+    if rho_min > 0.0:
+        tp_c = 0.0
+        tp_def = 0.0
+        for g in range(G - 1, -1, -1):
+            tp_c += hp[g + 1] * inv_z
+            if g == idx_default:
+                tp_def = tp_c
+        rec_floor = rho_min * (tp_def / (n_pos if n_pos > 1e-8 else 1e-8)) - 1e-12
     inv_np = 1.0 / (n_pos if n_pos > 1e-8 else 1e-8)
+    inv_w = 1.0 / (W_tot if W_tot > 1.0 else 1.0)
+    th_def = grid[idx_default]
     tp_c = 0.0
     fp_c = 0.0
     best_obj = -1e18
@@ -1865,13 +1938,15 @@ def _opt_1d_hist(
     for g in range(G - 1, -1, -1):
         tp_c += hp[g + 1] * inv_z
         fp_c += hn[g + 1] * inv_z
-        if g == idx_default or (tp_c * inv_np) >= rec_floor:
+        if rho_min <= 0.0 or g == idx_default or (tp_c * inv_np) >= rec_floor:
             fn_c = n_pos - tp_c
             if fn_c < 0.0:
                 fn_c = 0.0
-            obj = ((1.0 + beta2) * tp_c) / ((1.0 + beta2) * tp_c + beta2 * fn_c + fp_c + 1e-8) - pen[g]
+            fb = ((1.0 + beta2) * tp_c) / ((1.0 + beta2) * tp_c + beta2 * fn_c + fp_c + 1e-8)
+            hl_pen = lam_hl * ((fp_c + fn_c) * inv_w) if lam_hl > 0.0 else 0.0
+            obj = fb - hl_pen - pen[g]
             if obj >= best_obj - 1e-15:
-                if obj > best_obj + 1e-15 or g < best_g:
+                if obj > best_obj + 1e-15 or abs(grid[g] - th_def) < abs(grid[best_g] - th_def):
                     best_obj = obj
                     best_g = g
     return grid[best_g], n_pos
@@ -1879,8 +1954,8 @@ def _opt_1d_hist(
 
 @njit(cache=True, fastmath=True)
 def calibrate_nb(
-    H_pos: np.ndarray, H_neg: np.ndarray, inv_z: float, beta2: float,
-    pen: np.ndarray, grid: np.ndarray, idx_default: int, rho_min: float,
+    H_pos: np.ndarray, H_neg: np.ndarray, inv_z: float, W_tot: float, beta2: float,
+    pen: np.ndarray, grid: np.ndarray, idx_default: int, rho_min: float, lam_hl: float,
     nmp: float, default_theta: float, hierarchical: bool,
     l2ord: np.ndarray, n_k: int, subset_idx: np.ndarray, thetas: np.ndarray,
 ) -> int:
@@ -1906,20 +1981,20 @@ def calibrate_nb(
     else:
         cp = np.zeros((1, 1), dtype=np.float64)
         cn = np.zeros((1, 1), dtype=np.float64)
-        csz = np.zeros(1, dtype=np.int64)
+        csz = np.zeros(n_k, dtype=np.int64)
         for ell in range(L):
             for b in range(G + 1):
                 gp[b] += H_pos[ell, b]
                 gn[b] += H_neg[ell, b]
 
-    th_g_star, n_g = _opt_1d_hist(gp, gn, G, inv_z, beta2, pen, grid, idx_default, rho_min)
+    th_g_star, n_g = _opt_1d_hist(gp, gn, G, inv_z, W_tot * L, beta2, pen, grid, idx_default, rho_min, lam_hl)
     th_glob = (n_g * th_g_star + nmp * default_theta) / (n_g + nmp)
 
     c_priors = np.full(n_k if use_hier else 1, th_glob, dtype=np.float64)
     if use_hier:
         for c in range(n_k):
             if csz[c] >= 2:
-                th_c, n_c = _opt_1d_hist(cp[c], cn[c], G, inv_z, beta2, pen, grid, idx_default, rho_min)
+                th_c, n_c = _opt_1d_hist(cp[c], cn[c], G, inv_z, W_tot * csz[c], beta2, pen, grid, idx_default, rho_min, lam_hl)
                 c_priors[c] = (n_c * th_c + nmp * th_glob) / (n_c + nmp)
 
     changed = 0
@@ -1927,7 +2002,7 @@ def calibrate_nb(
     if n_sub > 0:
         for i in range(n_sub):
             ell = subset_idx[i]
-            th_s, n_p = _opt_1d_hist(H_pos[ell], H_neg[ell], G, inv_z, beta2, pen, grid, idx_default, rho_min)
+            th_s, n_p = _opt_1d_hist(H_pos[ell], H_neg[ell], G, inv_z, W_tot, beta2, pen, grid, idx_default, rho_min, lam_hl)
             prior = c_priors[l2ord[ell]] if use_hier else th_glob
             w = n_p / (n_p + nmp)
             th_new = w * th_s + (1.0 - w) * prior
@@ -1936,7 +2011,7 @@ def calibrate_nb(
             thetas[ell] = th_new
     else:
         for ell in range(L):
-            th_s, n_p = _opt_1d_hist(H_pos[ell], H_neg[ell], G, inv_z, beta2, pen, grid, idx_default, rho_min)
+            th_s, n_p = _opt_1d_hist(H_pos[ell], H_neg[ell], G, inv_z, W_tot, beta2, pen, grid, idx_default, rho_min, lam_hl)
             prior = c_priors[l2ord[ell]] if use_hier else th_glob
             w = n_p / (n_p + nmp)
             th_new = w * th_s + (1.0 - w) * prior
@@ -2144,9 +2219,9 @@ def warmup_all_kernels() -> None:
     coff = np.array([0, 2, 4], dtype=np.int64)
     s1 = np.ones(2); pi = np.full(4, 0.1)
     Hp = np.zeros((4, 18)); Hn = np.zeros((4, 18)); Dm = np.zeros((4, 4))
-    fp = np.array([0.08, 0.08, 0.001, 0.995, 1.0, 0.005, -2.2, 0.998, 0.996, 0.001, 0.002, 0.05], dtype=np.float64)
-    ip = np.array([0, 0, 10, 4, 4, FL_DENSE | FL_FAST_UPD | FL_DO_CAL | FL_DO_SCALER | FL_DO_COOC | FL_DENSE_PAIRS, 17, 1], dtype=np.int64)
-    stf = np.array([1.0, 0.9999, 0.01, 10.0, 1.0, 0.998, 1.0, 0.999, 0.0, 1.0], dtype=np.float64)
+    fp = np.array([0.08, 0.08, 0.001, 0.995, 1.0, 0.005, -2.2, 0.998, 0.996, 0.001, 0.002, 0.05, 0.05], dtype=np.float64)
+    ip = np.array([0, 0, 10, 4, 4, FL_DENSE | FL_FAST_UPD | FL_DO_CAL | FL_DO_SCALER | FL_DO_COOC | FL_DENSE_PAIRS | FL_EMPTY_RESCUE, 17, 1], dtype=np.int64)
+    stf = np.array([1.0, 0.9999, 0.01, 10.0, 1.0, 0.998, 0.0, 1.0, 0.999, 0.0, 1.0, 0.5], dtype=np.float64)
     sti = np.array([0, 32, 2, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
     rf = np.zeros((4, 4), dtype=np.float64)
     ri = np.zeros((4, 7), dtype=np.int64)
@@ -2169,5 +2244,5 @@ def warmup_all_kernels() -> None:
     ht_subgraph_to_csr_nb(np.array([0, 1], dtype=np.int64), hk, hv, np.ones(4), 1.0, 5.0, 0.5, 0.01)
     ht_prune_nb(hk, hv, 0.05, 8)
     grd = np.round(np.arange(0.05, 0.851, 0.05), 4)
-    pen = 0.02 * ((grd - 0.5) ** 2)
-    calibrate_nb(Hp, Hn, 1.0, 0.4225, pen, grd, 9, 0.90, 10.0, 0.5, True, np.array([0, 0, 1, 1], dtype=np.int64), 2, np.empty(0, dtype=np.int64), np.full(4, 0.5))
+    pen = 0.005 * ((grd - 0.5) ** 2)
+    calibrate_nb(Hp, Hn, 1.0, 10.0, 0.4225, pen, grd, 9, 0.0, 0.50, 10.0, 0.5, True, np.array([0, 0, 1, 1], dtype=np.int64), 2, np.empty(0, dtype=np.int64), np.full(4, 0.5))
